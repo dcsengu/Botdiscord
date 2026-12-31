@@ -1,24 +1,20 @@
 import asyncio
 import json
 import os
-import re
-from pathlib import Path
-from aiohttp import web
+import traceback
+from typing import Dict, List, Optional
+
 import discord
-from discord import app_commands
+from aiohttp import web
 from deep_translator import GoogleTranslator
+from discord import app_commands
 
-intents = discord.Intents.default()
-intents.message_content = True
-intents.members = True
+# ==========================================
+# CONFIGURACIÓN GENERAL
+# ==========================================
+ARCHIVO_CONFIG = "config_servidor.json"
 
-client = discord.Client(intents=intents)
-tree = app_commands.CommandTree(client)
-
-CONFIG_PATH = Path("config_servidor.json")
-LOCKS_POR_GUILD: dict[int, asyncio.Lock] = {}
-
-IDIOMAS_DISPONIBLES = {
+IDIOMAS_DISPONIBLES: Dict[str, str] = {
     "es": "Español",
     "en": "Inglés (English)",
     "pt": "Portugués (Português)",
@@ -29,470 +25,504 @@ IDIOMAS_DISPONIBLES = {
     "ru": "Ruso (Русский)",
 }
 
-OPCIONES_IDIOMAS = [
-    app_commands.Choice(name=nombre, value=codigo)
-    for codigo, nombre in IDIOMAS_DISPONIBLES.items()
-]
-
-
+# ==========================================
+# PERSISTENCIA JSON
+# ==========================================
 def cargar_config() -> dict:
-    if not CONFIG_PATH.exists():
+    if not os.path.exists(ARCHIVO_CONFIG):
         return {}
     try:
-        return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-    except Exception as e:
-        print(f"Error leyendo config: {e}")
+        with open(ARCHIVO_CONFIG, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
         return {}
 
 
 def guardar_config(data: dict) -> None:
-    CONFIG_PATH.write_text(
-        json.dumps(data, indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
+    with open(ARCHIVO_CONFIG, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
 
 
-def obtener_config_guild(guild_id: int) -> dict:
+def obtener_guild_cfg(guild_id: int) -> dict:
     data = cargar_config()
-    key = str(guild_id)
-    if key not in data:
-        data[key] = {
-            "excluidos": [],
-            "roles": {},       # {role_id_str: codigo_idioma}
-            "espejos": {},     # {canal_origen_id_str: {codigo_idioma: canal_espejo_id}}
-            "idioma_actual": None,
+    gid = str(guild_id)
+    if gid not in data:
+        data[gid] = {
+            "roles_idioma": {},      # {"es": [role_id, ...], "en": [...]}
+            "excluidos": [],         # [channel_id / category_id, ...]
+            "espejos": {},           # {"canal_origen_id": {"en": canal_espejo_id, ...}}
+            "espejos_ids": [],       # lista rápida de IDs de canales espejo para evitar bucles
         }
         guardar_config(data)
-    cfg = data[key]
-    cfg.setdefault("excluidos", [])
-    cfg.setdefault("roles", {})
-    cfg.setdefault("espejos", {})
-    cfg.setdefault("idioma_actual", None)
-    return cfg
+    else:
+        data[gid].setdefault("roles_idioma", {})
+        data[gid].setdefault("excluidos", [])
+        data[gid].setdefault("espejos", {})
+        data[gid].setdefault("espejos_ids", [])
+    return data[gid]
 
 
-def obtener_lock(guild_id: int) -> asyncio.Lock:
-    if guild_id not in LOCKS_POR_GUILD:
-        LOCKS_POR_GUILD[guild_id] = asyncio.Lock()
-    return LOCKS_POR_GUILD[guild_id]
+def actualizar_guild_cfg(guild_id: int, guild_cfg: dict) -> None:
+    data = cargar_config()
+    data[str(guild_id)] = guild_cfg
+    guardar_config(data)
 
 
-def formatear_nombre_canal(texto: str, es_categoria_o_voz: bool = False) -> str:
-    if es_categoria_o_voz:
-        return texto[:100]
-    limpio = texto.lower().strip()
-    limpio = re.sub(r"\s+", "-", limpio)
-    limpio = re.sub(r"[^a-z0-9\-_áéíóúñü]", "", limpio)
-    return limpio[:95] if limpio else "canal"
-
-
-def traducir_texto(texto: str, idioma_destino: str) -> str:
+# ==========================================
+# UTILIDADES DE TRADUCCIÓN Y CANALES
+# ==========================================
+def traducir_texto_sync(texto: str, destino: str) -> str:
     if not texto or not texto.strip():
         return texto
     try:
-        return GoogleTranslator(source="auto", target=idioma_destino).translate(texto)
+        return GoogleTranslator(source="auto", target=destino).translate(texto)
     except Exception as e:
-        print(f"Error traduciendo '{texto}': {e}")
+        print(f"[Traducción error -> {destino}]: {e}")
         return texto
 
 
-async def asegurar_espejos_canal(
-    guild: discord.Guild,
-    origen: discord.TextChannel,
-    roles_por_idioma: dict[str, discord.Role],
-    idioma_origen: str = "es",
-) -> dict[str, int]:
-    """Crea o reutiliza canales espejo usando SOLO los roles vinculados por el usuario."""
-    data = cargar_config()
-    cfg = data.setdefault(
-        str(guild.id),
-        {"excluidos": [], "roles": {}, "espejos": {}, "idioma_actual": None},
-    )
-    espejos_guild = cfg.setdefault("espejos", {})
-    mapa_canal = espejos_guild.setdefault(str(origen.id), {})
+async def traducir_texto(texto: str, destino: str) -> str:
+    return await asyncio.to_thread(traducir_texto_sync, texto, destino)
 
-    for codigo, rol_objetivo in roles_por_idioma.items():
-        if codigo == idioma_origen:
-            continue
 
-        canal_existente_id = mapa_canal.get(codigo)
-        if canal_existente_id and guild.get_channel(canal_existente_id):
-            continue
+def limpiar_nombre_canal(nombre: str) -> str:
+    limpio = nombre.strip().lower().replace(" ", "-")
+    permitidos = "".join(c for c in limpio if c.isalnum() or c in "-_")
+    return permitidos[:95] if permitidos else "canal"
 
-        base_traducida = await asyncio.to_thread(traducir_texto, origen.name, codigo)
-        nombre_espejo = formatear_nombre_canal(f"{base_traducida}-{codigo}")
 
-        overwrites: dict[discord.abc.Snowflake, discord.PermissionOverwrite] = {
-            guild.default_role: discord.PermissionOverwrite(view_channel=False),
-            rol_objetivo: discord.PermissionOverwrite(
-                view_channel=True,
-                read_message_history=True,
-                send_messages=False,
-            ),
-        }
+def esta_excluido(channel: discord.abc.GuildChannel, excluidos: List[int]) -> bool:
+    if channel.id in excluidos:
+        return True
+    if getattr(channel, "category_id", None) and channel.category_id in excluidos:
+        return True
+    return False
 
-        for otro_cod, otro_rol in roles_por_idioma.items():
-            if otro_cod != codigo and otro_rol.id != rol_objetivo.id:
-                overwrites[otro_rol] = discord.PermissionOverwrite(view_channel=False)
 
-        if guild.me:
-            overwrites[guild.me] = discord.PermissionOverwrite(
-                view_channel=True,
-                send_messages=True,
-                manage_channels=True,
+# ==========================================
+# CLIENTE DISCORD
+# ==========================================
+class TraductorBot(discord.Client):
+    def __init__(self, *, con_intents_privilegiados: bool = True):
+        intents = discord.Intents.default()
+        if con_intents_privilegiados:
+            intents.message_content = True
+            intents.members = True
+        super().__init__(intents=intents)
+        self.tree = app_commands.CommandTree(self)
+        self.intents_privilegiados = con_intents_privilegiados
+
+    async def on_ready(self):
+        print(f"Conectado como {self.user} (ID: {self.user.id})")
+        if not self.intents_privilegiados:
+            print(
+                "AVISO: El bot inició sin Privileged Intents. "
+                "Activa 'Message Content Intent' y 'Server Members Intent' en el Discord Developer Portal "
+                "para traducir mensajes automáticamente."
             )
 
-        nuevo_canal = await guild.create_text_channel(
-            name=nombre_espejo,
-            category=origen.category,
-            topic=f"Espejo automático ({codigo}) de #{origen.name}",
-            overwrites=overwrites,
-            reason=f"Espejo de idioma {codigo} para {origen.name}",
-        )
-        mapa_canal[codigo] = nuevo_canal.id
-        await asyncio.sleep(1.2)
+        # Sincronizar comandos por servidor para disponibilidad inmediata
+        for guild in self.guilds:
+            try:
+                self.tree.copy_global_to(guild=guild)
+                await self.tree.sync(guild=guild)
+                print(f"Comandos sincronizados en: {guild.name} ({guild.id})")
+            except Exception as e:
+                print(f"Error sincronizando en {guild.id}: {e}")
 
-    guardar_config(data)
-    return mapa_canal
+        try:
+            await self.tree.sync()
+        except Exception as e:
+            print(f"Error en sync global: {e}")
 
+    async def on_guild_join(self, guild: discord.Guild):
+        try:
+            self.tree.copy_global_to(guild=guild)
+            await self.tree.sync(guild=guild)
+        except Exception as e:
+            print(f"Error sincronizando al entrar a {guild.id}: {e}")
 
-async def traducir_canales_guild(guild: discord.Guild, codigo_idioma: str) -> tuple[int, int]:
-    """Traduce nombres y temas de canales no excluidos de forma global."""
-    lock = obtener_lock(guild.id)
-    async with lock:
-        cfg = obtener_config_guild(guild.id)
-        excluidos = set(cfg.get("excluidos", []))
-        ids_espejos = {
-            cid
-            for mapa in cfg.get("espejos", {}).values()
-            for cid in mapa.values()
-        }
+    async def on_message(self, message: discord.Message):
+        if message.author.bot or not message.guild:
+            return
+        if not message.content or not message.content.strip():
+            return
 
-        actualizados = 0
-        omitidos = 0
+        cfg = obtener_guild_cfg(message.guild.id)
 
-        for channel in guild.channels:
-            if channel.id in excluidos or channel.id in ids_espejos:
-                omitidos += 1
+        # Evitar bucle si el mensaje se escribió en un canal espejo o excluido
+        if message.channel.id in cfg["espejos_ids"]:
+            return
+        if isinstance(message.channel, discord.abc.GuildChannel) and esta_excluido(
+            message.channel, cfg["excluidos"]
+        ):
+            return
+
+        origen_id = str(message.channel.id)
+        espejos_canal: Dict[str, int] = cfg["espejos"].get(origen_id, {})
+        if not espejos_canal:
+            return
+
+        for lang_code, espejo_channel_id in espejos_canal.items():
+            destino_ch = message.guild.get_channel(espejo_channel_id)
+            if not isinstance(destino_ch, discord.TextChannel):
                 continue
 
+            texto_traducido = await traducir_texto(message.content, lang_code)
+            if not texto_traducido:
+                continue
+
+            embed = discord.Embed(
+                description=texto_traducido[:4000],
+                color=discord.Color.blurple(),
+            )
+            embed.set_author(
+                name=message.author.display_name,
+                icon_url=message.author.display_avatar.url,
+            )
+            embed.set_footer(text=f"Traducido al {IDIOMAS_DISPONIBLES.get(lang_code, lang_code)}")
+
             try:
-                es_cat_o_voz = isinstance(
-                    channel,
-                    (discord.CategoryChannel, discord.VoiceChannel, discord.StageChannel),
-                )
-                nombre_traducido = await asyncio.to_thread(
-                    traducir_texto, channel.name, codigo_idioma
-                )
-                nuevo_nombre = formatear_nombre_canal(nombre_traducido, es_cat_o_voz)
-
-                if isinstance(channel, (discord.TextChannel, discord.ForumChannel)) and channel.topic:
-                    nuevo_topic = await asyncio.to_thread(
-                        traducir_texto, channel.topic, codigo_idioma
-                    )
-                    await channel.edit(name=nuevo_nombre, topic=nuevo_topic[:1024])
-                else:
-                    await channel.edit(name=nuevo_nombre)
-
-                actualizados += 1
-                await asyncio.sleep(1.5)
+                await destino_ch.send(embed=embed)
             except discord.Forbidden:
-                print(f"Sin permisos para editar: {channel.name}")
+                print(f"Sin permiso para escribir en canal espejo {destino_ch.id}")
             except Exception as e:
-                print(f"Error editando {channel.name}: {e}")
-
-        data = cargar_config()
-        data.setdefault(
-            str(guild.id),
-            {"excluidos": [], "roles": {}, "espejos": {}, "idioma_actual": None},
-        )["idioma_actual"] = codigo_idioma
-        guardar_config(data)
-
-        return actualizados, omitidos
+                print(f"Error enviando traducción a {destino_ch.id}: {e}")
 
 
-@tree.command(name="ping", description="Responde pong")
-async def ping(interaction: discord.Interaction):
-    await interaction.response.send_message("pong")
-
-
-@tree.command(
-    name="excluir-canal",
-    description="Activa o desactiva la traducción/duplicación para un canal",
-)
-@app_commands.describe(
-    canal="Canal o categoría a excluir o incluir",
-    excluir="True = no tocar | False = permitir",
-)
-@app_commands.checks.has_permissions(manage_channels=True)
-async def excluir_canal(
-    interaction: discord.Interaction,
-    canal: discord.abc.GuildChannel,
-    excluir: bool = True,
-):
-    if not interaction.guild:
-        await interaction.response.send_message("Solo funciona en servidores.", ephemeral=True)
-        return
-
-    data = cargar_config()
-    cfg = data.setdefault(
-        str(interaction.guild.id),
-        {"excluidos": [], "roles": {}, "espejos": {}, "idioma_actual": None},
-    )
-    excluidos = set(cfg.get("excluidos", []))
-
-    if excluir:
-        excluidos.add(canal.id)
-        msg = f"🚫 {canal.mention} excluido."
-    else:
-        excluidos.discard(canal.id)
-        msg = f"✅ {canal.mention} incluido."
-
-    cfg["excluidos"] = list(excluidos)
-    guardar_config(data)
-    await interaction.response.send_message(msg, ephemeral=True)
-
-
-@tree.command(name="ver-excluidos", description="Muestra los canales excluidos")
-async def ver_excluidos(interaction: discord.Interaction):
-    if not interaction.guild:
-        await interaction.response.send_message("Solo funciona en servidores.", ephemeral=True)
-        return
-
-    cfg = obtener_config_guild(interaction.guild.id)
-    ids = cfg.get("excluidos", [])
-    if not ids:
-        await interaction.response.send_message("No hay canales excluidos.", ephemeral=True)
-        return
-
-    lineas = [
-        f"• {interaction.guild.get_channel(i).mention if interaction.guild.get_channel(i) else i}"
-        for i in ids
+def registrar_comandos(client: TraductorBot) -> None:
+    opciones_idiomas = [
+        app_commands.Choice(name=nombre, value=codigo)
+        for codigo, nombre in IDIOMAS_DISPONIBLES.items()
     ]
-    await interaction.response.send_message("🚫 **Excluidos:**\n" + "\n".join(lineas), ephemeral=True)
 
-
-@tree.command(name="veridiomas", description="Muestra idiomas disponibles y roles vinculados")
-async def veridiomas(interaction: discord.Interaction):
-    if not interaction.guild:
-        await interaction.response.send_message("Solo funciona en servidores.", ephemeral=True)
-        return
-
-    cfg = obtener_config_guild(interaction.guild.id)
-    roles_cfg = cfg.get("roles", {})
-    agrupado = {c: [] for c in IDIOMAS_DISPONIBLES}
-
-    for rid, cod in roles_cfg.items():
-        rol = interaction.guild.get_role(int(rid))
-        if rol and cod in agrupado:
-            agrupado[cod].append(rol.mention)
-
-    lineas = [
-        f"• **{n}** (`{c}`): {', '.join(agrupado[c]) or '*sin rol*'}"
-        for c, n in IDIOMAS_DISPONIBLES.items()
-    ]
-    await interaction.response.send_message("🌐 **Idiomas:**\n" + "\n".join(lineas), ephemeral=True)
-
-
-@tree.command(
-    name="anadir-rol-idioma",
-    description="Vincula un rol ya creado en el servidor a un idioma",
-)
-@app_commands.describe(rol="Rol del servidor", idioma="Idioma del rol")
-@app_commands.choices(idioma=OPCIONES_IDIOMAS)
-@app_commands.checks.has_permissions(manage_roles=True)
-async def anadir_rol_idioma(
-    interaction: discord.Interaction,
-    rol: discord.Role,
-    idioma: app_commands.Choice[str],
-):
-    if not interaction.guild:
-        await interaction.response.send_message("Solo funciona en servidores.", ephemeral=True)
-        return
-
-    data = cargar_config()
-    cfg = data.setdefault(
-        str(interaction.guild.id),
-        {"excluidos": [], "roles": {}, "espejos": {}, "idioma_actual": None},
-    )
-    cfg.setdefault("roles", {})[str(rol.id)] = idioma.value
-    guardar_config(data)
-
-    await interaction.response.send_message(
-        f"✅ {rol.mention} vinculado a **{idioma.name}** (`{idioma.value}`).",
-        ephemeral=True,
-    )
-
-
-@tree.command(
-    name="duplicar-canales",
-    description="Crea canales espejo solo para los roles de idioma que ya vinculaste",
-)
-@app_commands.describe(idioma_base="Idioma original de tus canales (por defecto Español)")
-@app_commands.choices(idioma_base=OPCIONES_IDIOMAS)
-@app_commands.checks.has_permissions(manage_channels=True)
-async def duplicar_canales(
-    interaction: discord.Interaction,
-    idioma_base: app_commands.Choice[str] | None = None,
-):
-    await interaction.response.defer(ephemeral=True)
-    guild = interaction.guild
-    if not guild:
-        await interaction.followup.send("Solo funciona en servidores.")
-        return
-
-    cfg = obtener_config_guild(guild.id)
-    excluidos = set(cfg.get("excluidos", []))
-    roles_cfg = cfg.get("roles", {})
-
-    roles_por_idioma: dict[str, discord.Role] = {}
-    for role_id_str, cod in roles_cfg.items():
-        rol = guild.get_role(int(role_id_str))
-        if rol and cod in IDIOMAS_DISPONIBLES and cod not in roles_por_idioma:
-            roles_por_idioma[cod] = rol
-
-    if not roles_por_idioma:
-        await interaction.followup.send(
-            "❌ No hay roles vinculados. Crea tus roles y usa `/anadir-rol-idioma` primero."
+    # 1. /ping
+    @client.tree.command(name="ping", description="Comprueba si el bot está activo.")
+    async def ping(interaction: discord.Interaction):
+        await interaction.response.send_message(
+            f"pong ({round(client.latency * 1000)} ms)", ephemeral=True
         )
-        return
 
-    cod_base = idioma_base.value if idioma_base else "es"
-    creados = 0
-
-    for canal in guild.text_channels:
-        if canal.id in excluidos:
-            continue
-        es_espejo = any(canal.id in mapa.values() for mapa in cfg.get("espejos", {}).values())
-        if es_espejo:
-            continue
-
-        antes = set(
-            obtener_config_guild(guild.id).get("espejos", {}).get(str(canal.id), {}).values()
-        )
-        despues_mapa = await asegurar_espejos_canal(guild, canal, roles_por_idioma, cod_base)
-        creados += max(0, len(set(despues_mapa.values()) - antes))
-
-    await interaction.followup.send(
-        f"✅ Listo. Se crearon **{creados}** canales espejo usando tus **{len(roles_por_idioma)}** roles vinculados."
+    # 2. /anadir-rol-idioma
+    @client.tree.command(
+        name="anadir-rol-idioma",
+        description="Vincula un rol del servidor con un idioma.",
     )
+    @app_commands.describe(rol="Rol del servidor", idioma="Idioma asociado al rol")
+    @app_commands.choices(idioma=opciones_idiomas)
+    @app_commands.checks.has_permissions(manage_roles=True)
+    async def anadir_rol_idioma(
+        interaction: discord.Interaction,
+        rol: discord.Role,
+        idioma: app_commands.Choice[str],
+    ):
+        cfg = obtener_guild_cfg(interaction.guild_id)
+        roles_lang = cfg["roles_idioma"].setdefault(idioma.value, [])
+        if rol.id not in roles_lang:
+            roles_lang.append(rol.id)
+        actualizar_guild_cfg(interaction.guild_id, cfg)
 
+        await interaction.response.send_message(
+            f"Rol {rol.mention} vinculado con **{idioma.name}** (`{idioma.value}`).",
+            ephemeral=True,
+        )
 
-@tree.command(
-    name="idioma",
-    description="Traduce nombres/temas de canales no excluidos al idioma elegido o al de tu rol",
-)
-@app_commands.describe(idioma="Opcional: idioma destino")
-@app_commands.choices(idioma=OPCIONES_IDIOMAS)
-@app_commands.checks.has_permissions(manage_channels=True)
-async def cambiar_idioma(
-    interaction: discord.Interaction,
-    idioma: app_commands.Choice[str] | None = None,
-):
-    await interaction.response.defer(ephemeral=True)
-    if not interaction.guild or not isinstance(interaction.user, discord.Member):
-        await interaction.followup.send("Solo funciona en servidores.")
-        return
+    # 3. /veridiomas
+    @client.tree.command(
+        name="veridiomas",
+        description="Muestra los idiomas disponibles y los roles vinculados.",
+    )
+    async def veridiomas(interaction: discord.Interaction):
+        cfg = obtener_guild_cfg(interaction.guild_id)
+        lineas = []
+        for codigo, nombre in IDIOMAS_DISPONIBLES.items():
+            role_ids = cfg["roles_idioma"].get(codigo, [])
+            menciones = [
+                f"<@&{rid}>" for rid in role_ids if interaction.guild.get_role(rid)
+            ]
+            roles_txt = ", ".join(menciones) if menciones else "*Sin rol vinculado*"
+            lineas.append(f"• **{nombre}** (`{codigo}`): {roles_txt}")
 
-    cfg = obtener_config_guild(interaction.guild.id)
-    codigo = idioma.value if idioma else None
+        await interaction.response.send_message("\n".join(lineas), ephemeral=True)
 
-    if not codigo:
-        roles_cfg = cfg.get("roles", {})
-        for rol in interaction.user.roles:
-            if roles_cfg.get(str(rol.id)) in IDIOMAS_DISPONIBLES:
-                codigo = roles_cfg[str(rol.id)]
+    # 4. /excluir-canal
+    @client.tree.command(
+        name="excluir-canal",
+        description="Activa o desactiva la exclusión de un canal o categoría.",
+    )
+    @app_commands.describe(
+        canal="Canal o categoría a excluir",
+        excluir="True para excluir, False para volver a incluir",
+    )
+    @app_commands.checks.has_permissions(manage_channels=True)
+    async def excluir_canal(
+        interaction: discord.Interaction,
+        canal: discord.abc.GuildChannel,
+        excluir: bool = True,
+    ):
+        cfg = obtener_guild_cfg(interaction.guild_id)
+        if excluir:
+            if canal.id not in cfg["excluidos"]:
+                cfg["excluidos"].append(canal.id)
+            estado = "excluido"
+        else:
+            if canal.id in cfg["excluidos"]:
+                cfg["excluidos"].remove(canal.id)
+            estado = "incluido nuevamente"
+
+        actualizar_guild_cfg(interaction.guild_id, cfg)
+        await interaction.response.send_message(
+            f"El canal/categoría {canal.mention} ha sido **{estado}**.",
+            ephemeral=True,
+        )
+
+    # 5. /ver-excluidos
+    @client.tree.command(
+        name="ver-excluidos",
+        description="Lista los canales y categorías excluidos de traducción/duplicación.",
+    )
+    async def ver_excluidos(interaction: discord.Interaction):
+        cfg = obtener_guild_cfg(interaction.guild_id)
+        if not cfg["excluidos"]:
+            await interaction.response.send_message(
+                "No hay canales ni categorías excluidos.", ephemeral=True
+            )
+            return
+
+        items = []
+        for cid in cfg["excluidos"]:
+            ch = interaction.guild.get_channel(cid)
+            items.append(f"• {ch.mention if ch else f'ID `{cid}`'}")
+
+        await interaction.response.send_message(
+            "**Canales/categorías excluidos:**\n" + "\n".join(items),
+            ephemeral=True,
+        )
+
+    # 6. /duplicar-canales
+    @client.tree.command(
+        name="duplicar-canales",
+        description="Crea canales espejo privados para cada rol de idioma configurado.",
+    )
+    @app_commands.describe(
+        idioma_base="Idioma principal del servidor (no se duplicará ese idioma)"
+    )
+    @app_commands.choices(idioma_base=opciones_idiomas)
+    @app_commands.checks.has_permissions(manage_channels=True)
+    async def duplicar_canales(
+        interaction: discord.Interaction,
+        idioma_base: Optional[app_commands.Choice[str]] = None,
+    ):
+        await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild
+        cfg = obtener_guild_cfg(guild.id)
+        base_code = idioma_base.value if idioma_base else "es"
+
+        # Filtrar idiomas con roles válidos distintos al idioma base
+        idiomas_objetivo: Dict[str, List[discord.Role]] = {}
+        for lang_code, role_ids in cfg["roles_idioma"].items():
+            if lang_code == base_code:
+                continue
+            roles_validos = [
+                guild.get_role(rid) for rid in role_ids if guild.get_role(rid) is not None
+            ]
+            if roles_validos:
+                idiomas_objetivo[lang_code] = roles_validos
+
+        if not idiomas_objetivo:
+            await interaction.followup.send(
+                "No hay roles vinculados para otros idiomas distintos al idioma base. "
+                "Usa primero `/anadir-rol-idioma`.",
+                ephemeral=True,
+            )
+            return
+
+        creados = 0
+        for lang_code, roles in idiomas_objetivo.items():
+            if len(guild.channels) >= 490:
                 break
 
-    if not codigo:
-        await interaction.followup.send("❌ Elige un idioma o vincula tu rol con `/anadir-rol-idioma`.")
-        return
+            nombre_cat = f"🌐 {IDIOMAS_DISPONIBLES.get(lang_code, lang_code)}"
+            overwrites_cat = {
+                guild.default_role: discord.PermissionOverwrite(view_channel=False),
+                guild.me: discord.PermissionOverwrite(
+                    view_channel=True, send_messages=True, manage_channels=True
+                ),
+            }
+            for r in roles:
+                overwrites_cat[r] = discord.PermissionOverwrite(
+                    view_channel=True, send_messages=True, read_message_history=True
+                )
 
-    actualizados, omitidos = await traducir_canales_guild(interaction.guild, codigo)
-    await interaction.followup.send(
-        f"✅ Idioma: **{IDIOMAS_DISPONIBLES[codigo]}** | Traducidos: **{actualizados}** | Excluidos: **{omitidos}**."
+            categoria = discord.utils.get(guild.categories, name=nombre_cat)
+            if categoria is None:
+                categoria = await guild.create_category(
+                    name=nombre_cat, overwrites=overwrites_cat
+                )
+
+            for canal in list(guild.text_channels):
+                if len(guild.channels) >= 495:
+                    break
+                if canal.id in cfg["espejos_ids"]:
+                    continue
+                if esta_excluido(canal, cfg["excluidos"]):
+                    continue
+
+                origen_id = str(canal.id)
+                cfg["espejos"].setdefault(origen_id, {})
+
+                # Si ya existe un espejo válido para ese idioma, saltar
+                espejo_existente_id = cfg["espejos"][origen_id].get(lang_code)
+                if espejo_existente_id and guild.get_channel(espejo_existente_id):
+                    continue
+
+                nombre_trad = await traducir_texto(canal.name, lang_code)
+                nombre_final = f"{limpiar_nombre_canal(nombre_trad)}-{lang_code}"[:100]
+                tema_trad = (
+                    await traducir_texto(canal.topic, lang_code) if canal.topic else None
+                )
+
+                nuevo_canal = await guild.create_text_channel(
+                    name=nombre_final,
+                    category=categoria,
+                    topic=tema_trad[:1024] if tema_trad else None,
+                    overwrites=overwrites_cat,
+                )
+                cfg["espejos"][origen_id][lang_code] = nuevo_canal.id
+                if nuevo_canal.id not in cfg["espejos_ids"]:
+                    cfg["espejos_ids"].append(nuevo_canal.id)
+                creados += 1
+                await asyncio.sleep(0.6)
+
+        actualizar_guild_cfg(guild.id, cfg)
+        await interaction.followup.send(
+            f"Proceso completado. Canales espejo creados: **{creados}**.",
+            ephemeral=True,
+        )
+
+    # 7. /idioma
+    @client.tree.command(
+        name="idioma",
+        description="Traduce nombres y temas de canales no excluidos a un idioma.",
     )
+    @app_commands.describe(idioma="Idioma destino (si se omite, detecta el de tu rol)")
+    @app_commands.choices(idioma=opciones_idiomas)
+    @app_commands.checks.has_permissions(manage_channels=True)
+    async def idioma_cmd(
+        interaction: discord.Interaction,
+        idioma: Optional[app_commands.Choice[str]] = None,
+    ):
+        await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild
+        cfg = obtener_guild_cfg(guild.id)
 
+        destino = idioma.value if idioma else None
+        if not destino and isinstance(interaction.user, discord.Member):
+            user_role_ids = {r.id for r in interaction.user.roles}
+            for lang_code, role_ids in cfg["roles_idioma"].items():
+                if user_role_ids.intersection(role_ids):
+                    destino = lang_code
+                    break
 
-@cambiar_idioma.error
-@excluir_canal.error
-@anadir_rol_idioma.error
-@duplicar_canales.error
-async def error_permisos(interaction: discord.Interaction, error: app_commands.AppCommandError):
-    if isinstance(error, app_commands.MissingPermissions):
-        await interaction.response.send_message("❌ No tienes permisos suficientes.", ephemeral=True)
-
-
-@client.event
-async def on_message(message: discord.Message):
-    if not message.guild or message.author.bot or message.webhook_id is not None:
-        return
-    if not isinstance(message.channel, discord.TextChannel):
-        return
-
-    cfg = obtener_config_guild(message.guild.id)
-    if message.channel.id in set(cfg.get("excluidos", [])):
-        return
-
-    mapa_espejos = cfg.get("espejos", {}).get(str(message.channel.id))
-    if not mapa_espejos:
-        return
-
-    contenido = message.content.strip()
-    if not contenido:
-        return
-
-    for codigo, canal_id in mapa_espejos.items():
-        destino = message.guild.get_channel(canal_id)
-        if not isinstance(destino, discord.TextChannel):
-            continue
-
-        traducido = await asyncio.to_thread(traducir_texto, contenido, codigo)
-        try:
-            await destino.send(
-                f"**{message.author.display_name}** ({codigo}):\n{traducido}",
-                allowed_mentions=discord.AllowedMentions.none(),
+        if not destino:
+            await interaction.followup.send(
+                "Indica un `idioma` o asígnate primero un rol vinculado con `/anadir-rol-idioma`.",
+                ephemeral=True,
             )
-            await asyncio.sleep(0.6)
-        except Exception as e:
-            print(f"Error enviando espejo a #{destino.name}: {e}")
+            return
+
+        actualizados = 0
+        for canal in list(guild.text_channels):
+            if canal.id in cfg["espejos_ids"] or esta_excluido(canal, cfg["excluidos"]):
+                continue
+
+            nuevo_nombre = limpiar_nombre_canal(
+                await traducir_texto(canal.name, destino)
+            )
+            nuevo_tema = (
+                await traducir_texto(canal.topic, destino) if canal.topic else None
+            )
+
+            try:
+                await canal.edit(
+                    name=nuevo_nombre[:100],
+                    topic=nuevo_tema[:1024] if nuevo_tema else None,
+                )
+                actualizados += 1
+                await asyncio.sleep(1.2)
+            except Exception as e:
+                print(f"No se pudo editar {canal.id}: {e}")
+
+        await interaction.followup.send(
+            f"Canales traducidos a **{IDIOMAS_DISPONIBLES.get(destino, destino)}**: **{actualizados}**.",
+            ephemeral=True,
+        )
+
+    @client.tree.error
+    async def on_app_command_error(
+        interaction: discord.Interaction, error: app_commands.AppCommandError
+    ):
+        msg = f"Error ejecutando el comando: `{error}`"
+        if isinstance(error, app_commands.MissingPermissions):
+            msg = "No tienes permisos suficientes para usar este comando."
+        if interaction.response.is_done():
+            await interaction.followup.send(msg, ephemeral=True)
+        else:
+            await interaction.response.send_message(msg, ephemeral=True)
 
 
-@client.event
-async def on_ready():
-    await tree.sync()
-    print(f"Conectado como {client.user}")
-
-
-async def health_handler(request: web.Request) -> web.Response:
-    return web.Response(text="ok", status=200)
-
-
-async def start_health_server() -> web.AppRunner:
+# ==========================================
+# SERVIDOR HTTP PARA RENDER (HEALTH CHECK)
+# ==========================================
+async def iniciar_web_server() -> web.AppRunner:
     app = web.Application()
-    app.router.add_get("/", health_handler)
-    app.router.add_get("/health", health_handler)
+
+    async def handle_ok(request):
+        return web.Response(text="Bot activo OK")
+
+    app.router.add_get("/", handle_ok)
+    app.router.add_get("/health", handle_ok)
 
     runner = web.AppRunner(app)
     await runner.setup()
-    port = int(os.environ.get("PORT", "10000"))
+    port = int(os.environ.get("PORT", 10000))
     site = web.TCPSite(runner, "0.0.0.0", port)
     await site.start()
     print(f"Servidor HTTP escuchando en 0.0.0.0:{port}")
     return runner
 
 
-async def main() -> None:
-    token = os.environ.get("DISCORD_TOKEN")
+# ==========================================
+# ARRANQUE PRINCIPAL
+# ==========================================
+async def main():
+    token = os.environ.get("DISCORD_TOKEN", "").strip()
     if not token:
-        raise RuntimeError("Falta configurar DISCORD_TOKEN en Environment Variables")
+        raise RuntimeError("Falta la variable de entorno DISCORD_TOKEN en Render.")
 
-    runner = await start_health_server()
+    runner = await iniciar_web_server()
+
     try:
-        await client.start(token)
+        client = TraductorBot(con_intents_privilegiados=True)
+        registrar_comandos(client)
+        try:
+            await client.start(token)
+        except discord.errors.PrivilegedIntentsRequired:
+            print(
+                "PrivilegedIntentsRequired detectado: reintentando arranque sin intents privilegiados..."
+            )
+            await client.close()
+            client = TraductorBot(con_intents_privilegiados=False)
+            registrar_comandos(client)
+            await client.start(token)
     finally:
         await runner.cleanup()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass
+    except Exception:
+        traceback.print_exc()
