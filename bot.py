@@ -108,6 +108,7 @@ def obtener_guild_cfg(guild_id: int) -> dict:
             "espejos": {},
             "espejos_ids": [],
             "mensajes_traducidos": {},
+            "mensajes_enlazados": {},
             "auto_duplicar": False,
             "categorias_vigiladas": [],
         }
@@ -118,6 +119,7 @@ def obtener_guild_cfg(guild_id: int) -> dict:
         data[gid].setdefault("espejos", {})
         data[gid].setdefault("espejos_ids", [])
         data[gid].setdefault("mensajes_traducidos", {})
+        data[gid].setdefault("mensajes_enlazados", {})
         data[gid].setdefault("auto_duplicar", False)
         data[gid].setdefault("categorias_vigiladas", [])
     return data[gid]
@@ -132,19 +134,27 @@ def actualizar_guild_cfg(guild_id: int, guild_cfg: dict) -> None:
 # ==========================================
 # TRADUCCIÓN, WEBHOOKS Y CANALES
 # ==========================================
-def traducir_texto_sync(texto: str, destino: str) -> Optional[str]:
+def traducir_texto_sync(
+    texto: str, destino: str, origen: str = IDIOMA_BASE
+) -> Optional[str]:
     if not texto or not texto.strip():
         return None
     try:
-        traducido = GoogleTranslator(source="auto", target=destino).translate(texto)
-        return traducido if traducido else None
+        traducido = GoogleTranslator(source=origen, target=destino).translate(texto)
+        if traducido and traducido.strip():
+            return traducido.strip()
+        # Segundo intento con auto si con origen fijo devolvió vacío
+        traducido_auto = GoogleTranslator(source="auto", target=destino).translate(texto)
+        return traducido_auto.strip() if traducido_auto else None
     except Exception as e:
-        print(f"[traducir {destino}]: {e}")
+        print(f"[traducir {origen}->{destino}]: {e}")
         return None
 
 
-async def traducir_texto(texto: str, destino: str) -> Optional[str]:
-    return await asyncio.to_thread(traducir_texto_sync, texto, destino)
+async def traducir_texto(
+    texto: str, destino: str, origen: str = IDIOMA_BASE
+) -> Optional[str]:
+    return await asyncio.to_thread(traducir_texto_sync, texto, destino, origen)
 
 
 async def obtener_o_crear_webhook(canal: discord.TextChannel) -> Optional[discord.Webhook]:
@@ -170,13 +180,14 @@ async def enviar_traduccion_webhook(
     *,
     adjuntos_urls: Optional[List[str]] = None,
     permitir_fallback_sin_traducir: bool = True,
-) -> bool:
+) -> Optional[int]:
+    """Envía el mensaje traducido y devuelve el ID del mensaje creado en el espejo."""
     contenido_final = ""
     if texto and texto.strip():
-        texto_traducido = await traducir_texto(texto, lang_code)
+        texto_traducido = await traducir_texto(texto, lang_code, origen=IDIOMA_BASE)
         if not texto_traducido:
             if not permitir_fallback_sin_traducir:
-                return False
+                return None
             texto_traducido = texto
         contenido_final = texto_traducido
 
@@ -189,21 +200,22 @@ async def enviar_traduccion_webhook(
         )
 
     if not contenido_final:
-        return False
+        return None
 
     contenido = contenido_final[:2000]
     webhook = await obtener_o_crear_webhook(destino_ch)
 
     if webhook:
-        await webhook.send(
+        msg_enviado = await webhook.send(
             content=contenido,
             username=autor_nombre[:80],
             avatar_url=avatar_url,
-            wait=False,
+            wait=True,
         )
+        return msg_enviado.id if msg_enviado else None
     else:
-        await destino_ch.send(f"**{autor_nombre}:** {contenido}")
-    return True
+        msg_enviado = await destino_ch.send(f"**{autor_nombre}:** {contenido}")
+        return msg_enviado.id
 
 
 def limpiar_nombre_canal(nombre: str) -> str:
@@ -312,14 +324,12 @@ async def redescubrir_espejos_de_canal(
     nombre_orig_norm = normalizar_texto(canal.name)
     cat_orig_norm = normalizar_texto(canal.category.name) if canal.category else None
 
-    # Traducciones esperadas del nombre del canal base para empatar exacto
     nombres_esperados: Dict[str, str] = {}
     for code in CODIGOS_ESPEJO:
-        trad = await traducir_texto(canal.name, code)
+        trad = await traducir_texto(canal.name, code, origen=IDIOMA_BASE)
         base = limpiar_nombre_canal(trad or canal.name)
         nombres_esperados[code] = f"{base}-{code}"
 
-    # Candidatos en la misma categoría (o categoría-2, -3) o en todo el guild si no hay
     candidatos_misma_cat: List[discord.TextChannel] = []
     candidatos_guild: List[discord.TextChannel] = []
 
@@ -411,6 +421,7 @@ async def crear_o_actualizar_espejos_de_canal(
                 manage_channels=True,
                 manage_permissions=True,
                 manage_webhooks=True,
+                manage_messages=True,
             ),
         }
 
@@ -445,11 +456,13 @@ async def crear_o_actualizar_espejos_de_canal(
                 pass
             canal_espejo = espejo_existente
         else:
-            nombre_trad = await traducir_texto(canal.name, lang_code)
+            nombre_trad = await traducir_texto(canal.name, lang_code, origen=IDIOMA_BASE)
             nombre_base = limpiar_nombre_canal(nombre_trad or canal.name)
             nombre_final = f"{nombre_base}-{lang_code}"[:100]
             tema_trad = (
-                await traducir_texto(canal.topic, lang_code) if canal.topic else None
+                await traducir_texto(canal.topic, lang_code, origen=IDIOMA_BASE)
+                if canal.topic
+                else None
             )
             tema_final = tema_trad or canal.topic
 
@@ -500,7 +513,7 @@ async def crear_o_actualizar_espejos_de_canal(
                     continue
                 try:
                     adj_urls = [a.url for a in m.attachments]
-                    enviado = await enviar_traduccion_webhook(
+                    msg_espejo_id = await enviar_traduccion_webhook(
                         destino_ch=canal_espejo,
                         autor_nombre=m.author.display_name,
                         avatar_url=m.author.display_avatar.url,
@@ -509,8 +522,10 @@ async def crear_o_actualizar_espejos_de_canal(
                         adjuntos_urls=adj_urls,
                         permitir_fallback_sin_traducir=True,
                     )
-                    if enviado:
+                    if msg_espejo_id:
                         ya_enviados.add(m.id)
+                        enlaces = cfg["mensajes_enlazados"].setdefault(str(m.id), [])
+                        enlaces.append({"ch": canal_espejo.id, "msg": msg_espejo_id})
                         mensajes_copiados += 1
                         await asyncio.sleep(0.7)
                 except discord.Forbidden:
@@ -521,6 +536,36 @@ async def crear_o_actualizar_espejos_de_canal(
             cfg["mensajes_traducidos"][clave_hist] = list(ya_enviados)[-500:]
 
     return creados, actualizados, origenes_ocultos, fallos_origen, mensajes_copiados
+
+
+async def borrar_mensajes_enlazados(guild: discord.Guild, message_id: int) -> None:
+    """Borra en todos los canales espejo las copias asociadas a un mensaje eliminado."""
+    cfg = obtener_guild_cfg(guild.id)
+    mid_str = str(message_id)
+    enlaces = cfg.get("mensajes_enlazados", {}).pop(mid_str, None)
+
+    if enlaces:
+        for item in enlaces:
+            ch = guild.get_channel(int(item["ch"]))
+            if isinstance(ch, discord.TextChannel):
+                try:
+                    partial = ch.get_partial_message(int(item["msg"]))
+                    await partial.delete()
+                except (discord.NotFound, discord.Forbidden):
+                    pass
+                except Exception as e:
+                    print(f"[borrar espejo msg]: {e}")
+
+    # También limpiar si el mensaje borrado era uno de los espejos
+    for orig_id, lista in list(cfg.get("mensajes_enlazados", {}).items()):
+        filtrada = [it for it in lista if int(it["msg"]) != message_id]
+        if len(filtrada) != len(lista):
+            if filtrada:
+                cfg["mensajes_enlazados"][orig_id] = filtrada
+            else:
+                cfg["mensajes_enlazados"].pop(orig_id, None)
+
+    actualizar_guild_cfg(guild.id, cfg)
 
 
 # ==========================================
@@ -615,7 +660,6 @@ class Bot(discord.Client):
 
         self._canales_en_proceso.add(channel.id)
         try:
-            # Pequeña espera para que Discord termine de aplicar permisos de categoría
             await asyncio.sleep(1.5)
             categorias_extra: Dict[int, List[discord.CategoryChannel]] = {}
             await crear_o_actualizar_espejos_de_canal(
@@ -636,6 +680,29 @@ class Bot(discord.Client):
         finally:
             self._canales_en_proceso.discard(channel.id)
 
+    async def on_message_delete(self, message: discord.Message):
+        if not message.guild:
+            return
+        await borrar_mensajes_enlazados(message.guild, message.id)
+
+    async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent):
+        if not payload.guild_id:
+            return
+        guild = self.get_guild(payload.guild_id)
+        if guild:
+            await borrar_mensajes_enlazados(guild, payload.message_id)
+
+    async def on_raw_bulk_message_delete(
+        self, payload: discord.RawBulkMessageDeleteEvent
+    ):
+        if not payload.guild_id:
+            return
+        guild = self.get_guild(payload.guild_id)
+        if not guild:
+            return
+        for mid in payload.message_ids:
+            await borrar_mensajes_enlazados(guild, mid)
+
     async def on_message(self, message: discord.Message):
         if message.author.bot or message.webhook_id is not None or not message.guild:
             return
@@ -649,7 +716,6 @@ class Bot(discord.Client):
                 print("[relay] message.content vacío: activa Message Content Intent")
             return
 
-        # Nunca reenviar mensajes escritos dentro de un canal espejo (-en, -pt, etc.)
         if es_canal_espejo_por_nombre(message.channel.name):
             return
 
@@ -663,7 +729,6 @@ class Bot(discord.Client):
         origen_id = str(message.channel.id)
         espejos_canal: Dict[str, int] = dict(cfg["espejos"].get(origen_id, {}))
 
-        # Si el JSON no tiene espejos para este canal (ej. reinicio en Render), buscarlos en el servidor
         if not espejos_canal:
             espejos_canal = await redescubrir_espejos_de_canal(
                 message.guild, message.channel, cfg
@@ -676,6 +741,7 @@ class Bot(discord.Client):
         autor_nombre = message.author.display_name
         adj_urls = [a.url for a in message.attachments]
         hubo_cambios = False
+        enlaces_msg: List[Dict[str, int]] = []
 
         for lang_code, espejo_channel_id in list(espejos_canal.items()):
             if lang_code == IDIOMA_BASE:
@@ -688,7 +754,7 @@ class Bot(discord.Client):
                 continue
 
             try:
-                await enviar_traduccion_webhook(
+                msg_espejo_id = await enviar_traduccion_webhook(
                     destino_ch=destino_ch,
                     autor_nombre=autor_nombre,
                     avatar_url=avatar_url,
@@ -697,15 +763,15 @@ class Bot(discord.Client):
                     adjuntos_urls=adj_urls,
                     permitir_fallback_sin_traducir=True,
                 )
+                if msg_espejo_id:
+                    enlaces_msg.append({"ch": destino_ch.id, "msg": msg_espejo_id})
             except discord.Forbidden:
                 print(f"[relay] sin permiso en {destino_ch.id}")
             except Exception as e:
                 print(f"[relay] error envio {destino_ch.id}: {e}")
 
-        # Si algún canal espejo fue borrado, reintentar redescubrir por nombre
         if hubo_cambios:
             cfg["espejos"][origen_id] = espejos_canal
-            actualizar_guild_cfg(message.guild.id, cfg)
             if not espejos_canal:
                 nuevos = await redescubrir_espejos_de_canal(
                     message.guild, message.channel, cfg
@@ -714,7 +780,7 @@ class Bot(discord.Client):
                     destino_ch = message.guild.get_channel(ch_id)
                     if isinstance(destino_ch, discord.TextChannel):
                         try:
-                            await enviar_traduccion_webhook(
+                            msg_espejo_id = await enviar_traduccion_webhook(
                                 destino_ch=destino_ch,
                                 autor_nombre=autor_nombre,
                                 avatar_url=avatar_url,
@@ -723,8 +789,23 @@ class Bot(discord.Client):
                                 adjuntos_urls=adj_urls,
                                 permitir_fallback_sin_traducir=True,
                             )
+                            if msg_espejo_id:
+                                enlaces_msg.append(
+                                    {"ch": destino_ch.id, "msg": msg_espejo_id}
+                                )
                         except Exception:
                             pass
+
+        if enlaces_msg:
+            cfg["mensajes_enlazados"][str(message.id)] = enlaces_msg
+            # Mantener máximo 2000 registros recientes para no inflar el JSON
+            if len(cfg["mensajes_enlazados"]) > 2000:
+                claves_viejas = list(cfg["mensajes_enlazados"].keys())[:-2000]
+                for k in claves_viejas:
+                    cfg["mensajes_enlazados"].pop(k, None)
+
+        if hubo_cambios or enlaces_msg:
+            actualizar_guild_cfg(message.guild.id, cfg)
 
 
 def registrar_comandos(client: Bot) -> None:
@@ -1043,7 +1124,6 @@ def registrar_comandos(client: Bot) -> None:
 
         ids_filtradas = {c.id for c in categorias_filtradas}
 
-        # Guardar las categorías vigiladas y activar el modo automático
         cfg["categorias_vigiladas"] = [c.id for c in categorias_filtradas]
         cfg["auto_duplicar"] = True
 
@@ -1206,6 +1286,7 @@ def registrar_comandos(client: Bot) -> None:
 
         cfg["espejos"] = {}
         cfg["espejos_ids"] = []
+        cfg["mensajes_enlazados"] = {}
         for cid in list(cfg.get("mensajes_traducidos", {}).keys()):
             if cid.isdigit() and int(cid) in ids_borrados:
                 cfg["mensajes_traducidos"].pop(cid, None)
@@ -1263,10 +1344,12 @@ def registrar_comandos(client: Bot) -> None:
             if canal.id in cfg["espejos_ids"] or esta_excluido(canal, cfg["excluidos"]):
                 continue
 
-            trad_nombre = await traducir_texto(canal.name, destino)
+            trad_nombre = await traducir_texto(canal.name, destino, origen=IDIOMA_BASE)
             nuevo_nombre = limpiar_nombre_canal(trad_nombre or canal.name)
             nuevo_tema = (
-                await traducir_texto(canal.topic, destino) if canal.topic else None
+                await traducir_texto(canal.topic, destino, origen=IDIOMA_BASE)
+                if canal.topic
+                else None
             )
             tema_final = nuevo_tema or canal.topic
 
