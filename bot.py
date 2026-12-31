@@ -3,6 +3,7 @@ import json
 import os
 import re
 import traceback
+import unicodedata
 from typing import Dict, List, Optional, Tuple
 
 import discord
@@ -43,9 +44,41 @@ def embed_ui(
     emb = discord.Embed(title=titulo, description=texto, color=color)
     if guild and guild.icon:
         emb.set_thumbnail(url=guild.icon.url)
-    if guild:
-        emb.set_footer(text=guild.name)
     return emb
+
+
+def normalizar_texto(texto: str) -> str:
+    sin_tildes = "".join(
+        c
+        for c in unicodedata.normalize("NFD", texto.strip().lower())
+        if unicodedata.category(c) != "Mn"
+    )
+    return re.sub(r"\s+", " ", sin_tildes)
+
+
+def buscar_categoria(
+    guild: discord.Guild, nombre_entrada: str
+) -> Optional[discord.CategoryChannel]:
+    objetivo = normalizar_texto(nombre_entrada)
+    if not objetivo:
+        return None
+
+    # 1. Coincidencia exacta sin tildes
+    for cat in guild.categories:
+        if normalizar_texto(cat.name) == objetivo:
+            return cat
+
+    # 2. Coincidencia parcial (ej. "infomacion" -> "informacion")
+    for cat in guild.categories:
+        norm_cat = normalizar_texto(cat.name)
+        if objetivo in norm_cat or norm_cat in objetivo:
+            return cat
+        if len(objetivo) >= 5 and len(norm_cat) >= 5:
+            coincidencias = sum(1 for a, b in zip(objetivo, norm_cat) if a == b)
+            if coincidencias >= max(len(objetivo), len(norm_cat)) - 2:
+                return cat
+
+    return None
 
 
 # ==========================================
@@ -488,12 +521,12 @@ def registrar_comandos(client: Bot) -> None:
 
     @client.tree.command(
         name="duplicar-canales",
-        description="Crea canales espejo, permisos y copia mensajes previos.",
+        description="Crea canales espejo en su misma categoría y copia mensajes previos.",
     )
     @app_commands.describe(
         idioma_base="Idioma base del servidor",
         ocultar_origen="Oculta el canal original a los roles ligados",
-        categorias="Opcional: categorías separadas por coma",
+        categorias="Opcional: categorías separadas por coma (ej: Información, Condo)",
         historial_limite="Mensajes previos a copiar (0-100)",
     )
     @app_commands.choices(idioma_base=opciones_idiomas)
@@ -533,25 +566,20 @@ def registrar_comandos(client: Bot) -> None:
             await interaction.followup.send(embed=embed, ephemeral=True)
             return
 
-        categoria_respaldo = discord.utils.find(
-            lambda c: c.name.strip().lower() in {"información", "informacion"},
-            guild.categories,
-        )
-
         categorias_filtradas: List[discord.CategoryChannel] = []
+        no_encontradas: List[str] = []
+
         if categorias and categorias.strip():
-            nombres = [n.strip().lower() for n in categorias.split(",") if n.strip()]
+            nombres = [n.strip() for n in categorias.split(",") if n.strip()]
             vistos = set()
             for nombre in nombres:
-                cat = discord.utils.find(
-                    lambda c: c.name.strip().lower() == nombre,
-                    guild.categories,
-                )
-                if cat is None and nombre in {"información", "informacion"}:
-                    cat = categoria_respaldo
-                if cat is not None and cat.id not in vistos:
-                    vistos.add(cat.id)
-                    categorias_filtradas.append(cat)
+                cat = buscar_categoria(guild, nombre)
+                if cat is not None:
+                    if cat.id not in vistos:
+                        vistos.add(cat.id)
+                        categorias_filtradas.append(cat)
+                else:
+                    no_encontradas.append(nombre)
 
             if not categorias_filtradas:
                 embed = embed_ui(
@@ -564,9 +592,6 @@ def registrar_comandos(client: Bot) -> None:
                 return
 
         ids_filtradas = {c.id for c in categorias_filtradas}
-        respaldo_filtro = (
-            categorias_filtradas[0] if categorias_filtradas else categoria_respaldo
-        )
 
         todos_roles_vinculados = set()
         for rids in cfg["roles_idioma"].values():
@@ -588,14 +613,14 @@ def registrar_comandos(client: Bot) -> None:
             if esta_excluido(canal, cfg["excluidos"]):
                 continue
 
+            # Si se indicaron categorías, solo duplica canales que pertenecen a esas categorías
+            # y mantiene cada espejo en su misma categoría original.
             if ids_filtradas:
-                cat_base = (
-                    canal.category
-                    if canal.category and canal.category.id in ids_filtradas
-                    else respaldo_filtro
-                )
+                if not canal.category or canal.category.id not in ids_filtradas:
+                    continue
+                cat_base = canal.category
             else:
-                cat_base = canal.category or categoria_respaldo
+                cat_base = canal.category
 
             origen_id = str(canal.id)
             cfg["espejos"].setdefault(origen_id, {})
@@ -668,7 +693,7 @@ def registrar_comandos(client: Bot) -> None:
                         if canal.topic
                         else None
                     )
-                    tema_final = (tema_trad or canal.topic)
+                    tema_final = tema_trad or canal.topic
 
                     try:
                         canal_espejo = await guild.create_text_channel(
@@ -753,7 +778,7 @@ def registrar_comandos(client: Bot) -> None:
         cats_txt = (
             ", ".join(c.name for c in categorias_filtradas)
             if categorias_filtradas
-            else "auto"
+            else "todas"
         )
         desc = (
             f"Categorías: {cats_txt}\n"
@@ -761,6 +786,8 @@ def registrar_comandos(client: Bot) -> None:
             f"Historial: `{mensajes_copiados}`\n"
             f"Ocultos en origen: `{origenes_ocultos}`"
         )
+        if no_encontradas:
+            desc += f"\nNo encontradas: {', '.join(f'`{x}`' for x in no_encontradas)}"
         if fallos_origen:
             desc += f" | Sin permiso: `{fallos_origen}`"
         if omitidos_limite:
@@ -769,7 +796,7 @@ def registrar_comandos(client: Bot) -> None:
         embed = embed_ui(
             "Listo",
             desc,
-            COLOR_OK if (fallos_origen == 0 and omitidos_limite == 0) else COLOR_AVISO,
+            COLOR_OK if (fallos_origen == 0 and omitidos_limite == 0 and not no_encontradas) else COLOR_AVISO,
             guild,
         )
         await interaction.followup.send(embed=embed, ephemeral=True)
