@@ -1,8 +1,9 @@
 import asyncio
 import json
 import os
+import re
 import traceback
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import discord
 from aiohttp import web
@@ -99,6 +100,41 @@ def esta_excluido(channel: discord.abc.GuildChannel, excluidos: List[int]) -> bo
     return False
 
 
+def resolver_canales_entrada(
+    guild: discord.Guild, texto: str
+) -> Tuple[List[discord.abc.GuildChannel], List[str]]:
+    tokens = [t.strip() for t in re.split(r"[\s,]+", texto.strip()) if t.strip()]
+    encontrados: List[discord.abc.GuildChannel] = []
+    no_encontrados: List[str] = []
+    vistos = set()
+
+    canales_guild = list(guild.channels)
+
+    for token in tokens:
+        canal: Optional[discord.abc.GuildChannel] = None
+
+        m_mention = re.fullmatch(r"<#(\d+)>", token)
+        if m_mention:
+            canal = guild.get_channel(int(m_mention.group(1)))
+        elif token.isdigit():
+            canal = guild.get_channel(int(token))
+        else:
+            nombre_buscado = token.lstrip("#").lower()
+            for ch in canales_guild:
+                if ch.name.lower() == nombre_buscado:
+                    canal = ch
+                    break
+
+        if canal is not None:
+            if canal.id not in vistos:
+                vistos.add(canal.id)
+                encontrados.append(canal)
+        else:
+            no_encontrados.append(token)
+
+    return encontrados, no_encontrados
+
+
 # ==========================================
 # CLIENTE DISCORD
 # ==========================================
@@ -118,14 +154,12 @@ class TraductorBot(discord.Client):
             return
         self._sincronizado = True
 
-        # Limpia comandos globales viejos para evitar duplicados con los de guild
         try:
             self.tree.clear_commands(guild=None)
             await self.tree.sync()
         except Exception as e:
             print(f"Aviso limpiando comandos globales: {e}")
 
-        # Re-registra los comandos en cada guild actual
         registrar_comandos(self, limpiar_antes=True)
         for guild in self.guilds:
             try:
@@ -159,7 +193,6 @@ class TraductorBot(discord.Client):
 
         cfg = obtener_guild_cfg(message.guild.id)
 
-        # Evitar bucle si el mensaje se escribió en un canal espejo o excluido
         if message.channel.id in cfg["espejos_ids"]:
             return
         if isinstance(message.channel, discord.abc.GuildChannel) and esta_excluido(
@@ -194,7 +227,6 @@ def registrar_comandos(client: TraductorBot, limpiar_antes: bool = False) -> Non
         for guild in client.guilds:
             client.tree.clear_commands(guild=guild)
 
-    # Evitar registrar dos veces si ya existen en el árbol base
     if client.tree.get_command("ping") is not None and not limpiar_antes:
         return
 
@@ -252,36 +284,52 @@ def registrar_comandos(client: TraductorBot, limpiar_antes: bool = False) -> Non
 
         await interaction.response.send_message("\n".join(lineas), ephemeral=True)
 
-    # 4. /excluir-canal
+    # 4. /excluir-canal (soporta 1 o varios canales/categorías)
     @client.tree.command(
         name="excluir-canal",
-        description="Activa o desactiva la exclusión de un canal o categoría.",
+        description="Excluye o reincorpora uno o varios canales/categorías (ej: #general #general-english).",
     )
     @app_commands.describe(
-        canal="Canal o categoría a excluir",
+        canales="Menciones (#canal), IDs o nombres separados por espacio o coma",
         excluir="True para excluir, False para volver a incluir",
     )
     @app_commands.checks.has_permissions(manage_channels=True)
     async def excluir_canal(
         interaction: discord.Interaction,
-        canal: discord.abc.GuildChannel,
+        canales: str,
         excluir: bool = True,
     ):
-        cfg = obtener_guild_cfg(interaction.guild_id)
-        if excluir:
-            if canal.id not in cfg["excluidos"]:
-                cfg["excluidos"].append(canal.id)
-            estado = "excluido"
-        else:
-            if canal.id in cfg["excluidos"]:
-                cfg["excluidos"].remove(canal.id)
-            estado = "incluido nuevamente"
+        guild = interaction.guild
+        encontrados, no_encontrados = resolver_canales_entrada(guild, canales)
 
-        actualizar_guild_cfg(interaction.guild_id, cfg)
-        await interaction.response.send_message(
-            f"El canal/categoría {canal.mention} ha sido **{estado}**.",
-            ephemeral=True,
-        )
+        if not encontrados:
+            await interaction.response.send_message(
+                f"No encontré ningún canal válido en: `{canales}`.",
+                ephemeral=True,
+            )
+            return
+
+        cfg = obtener_guild_cfg(guild.id)
+        afectados = []
+
+        for ch in encontrados:
+            if excluir:
+                if ch.id not in cfg["excluidos"]:
+                    cfg["excluidos"].append(ch.id)
+                cfg["espejos"].pop(str(ch.id), None)
+            else:
+                if ch.id in cfg["excluidos"]:
+                    cfg["excluidos"].remove(ch.id)
+            afectados.append(ch.mention)
+
+        actualizar_guild_cfg(guild.id, cfg)
+
+        estado = "excluidos" if excluir else "incluidos nuevamente"
+        msg = f"Canales {estado}: {', '.join(afectados)}."
+        if no_encontrados:
+            msg += f"\nNo encontrados: {', '.join(f'`{x}`' for x in no_encontrados)}."
+
+        await interaction.response.send_message(msg, ephemeral=True)
 
     # 5. /ver-excluidos
     @client.tree.command(
