@@ -15,6 +15,7 @@ from discord import app_commands
 # CONFIGURACIÓN
 # ==========================================
 ARCHIVO_CONFIG = "config_servidor.json"
+IDIOMA_BASE = "es"
 
 IDIOMAS_DISPONIBLES: Dict[str, str] = {
     "es": "Español",
@@ -27,7 +28,7 @@ IDIOMAS_DISPONIBLES: Dict[str, str] = {
     "ru": "Ruso",
 }
 
-CODIGOS_IDIOMA = tuple(IDIOMAS_DISPONIBLES.keys())
+CODIGOS_ESPEJO = tuple(c for c in IDIOMAS_DISPONIBLES if c != IDIOMA_BASE)
 
 COLOR_PRINCIPAL = 0x2B2D31
 COLOR_OK = 0x23A55A
@@ -63,12 +64,10 @@ def buscar_categoria(
     if not objetivo:
         return None
 
-    # 1. Coincidencia exacta sin tildes
     for cat in guild.categories:
         if normalizar_texto(cat.name) == objetivo:
             return cat
 
-    # 2. Coincidencia parcial (ej. "infomacion" -> "informacion")
     for cat in guild.categories:
         norm_cat = normalizar_texto(cat.name)
         if objetivo in norm_cat or norm_cat in objetivo:
@@ -339,6 +338,8 @@ class Bot(discord.Client):
         autor_nombre = message.author.display_name
 
         for lang_code, espejo_channel_id in espejos_canal.items():
+            if lang_code == IDIOMA_BASE:
+                continue
             destino_ch = message.guild.get_channel(espejo_channel_id)
             if not isinstance(destino_ch, discord.TextChannel):
                 continue
@@ -372,7 +373,7 @@ def registrar_comandos(client: Bot) -> None:
     async def ayuda(interaction: discord.Interaction):
         embed = embed_ui(
             "Comandos",
-            "Configuración y espejos del servidor.",
+            "El servidor base está en Español; los espejos se crean solo para los demás idiomas.",
             COLOR_PRINCIPAL,
             interaction.guild,
         )
@@ -423,9 +424,10 @@ def registrar_comandos(client: Bot) -> None:
         actualizar_guild_cfg(interaction.guild_id, cfg)
 
         nombre = IDIOMAS_DISPONIBLES[idioma.value]
+        extra = " (usa los canales base del servidor)" if idioma.value == IDIOMA_BASE else ""
         embed = embed_ui(
             "Listo",
-            f"{rol.mention} -> **{nombre}** (`{idioma.value}`)",
+            f"{rol.mention} -> **{nombre}** (`{idioma.value}`){extra}",
             COLOR_OK,
             interaction.guild,
         )
@@ -446,7 +448,8 @@ def registrar_comandos(client: Bot) -> None:
                 if interaction.guild and interaction.guild.get_role(rid)
             ]
             roles_txt = ", ".join(menciones) if menciones else "sin rol"
-            lineas.append(f"**{nombre}** (`{codigo}`) — {roles_txt}")
+            etiqueta = " [base]" if codigo == IDIOMA_BASE else ""
+            lineas.append(f"**{nombre}** (`{codigo}`){etiqueta} — {roles_txt}")
 
         embed = embed_ui("Idiomas", "\n".join(lineas), COLOR_PRINCIPAL, interaction.guild)
         await interaction.response.send_message(embed=embed, ephemeral=True)
@@ -521,19 +524,16 @@ def registrar_comandos(client: Bot) -> None:
 
     @client.tree.command(
         name="duplicar-canales",
-        description="Crea canales espejo en su misma categoría y copia mensajes previos.",
+        description="Crea espejos para otros idiomas; Español usa los canales base.",
     )
     @app_commands.describe(
-        idioma_base="Idioma base del servidor",
-        ocultar_origen="Oculta el canal original a los roles ligados",
+        ocultar_origen="Oculta los canales base a los roles de otros idiomas",
         categorias="Opcional: categorías separadas por coma (ej: Información, Condo)",
         historial_limite="Mensajes previos a copiar (0-100)",
     )
-    @app_commands.choices(idioma_base=opciones_idiomas)
     @app_commands.checks.has_permissions(manage_channels=True)
     async def duplicar_canales(
         interaction: discord.Interaction,
-        idioma_base: Optional[app_commands.Choice[str]] = None,
         ocultar_origen: bool = True,
         categorias: Optional[str] = None,
         historial_limite: int = 25,
@@ -541,17 +541,23 @@ def registrar_comandos(client: Bot) -> None:
         await interaction.response.defer(ephemeral=True)
         guild = interaction.guild
         cfg = obtener_guild_cfg(guild.id)
-        base_code = idioma_base.value if idioma_base else "es"
         limite_hist = max(0, min(historial_limite, 100))
+
+        roles_espanol = [
+            guild.get_role(rid)
+            for rid in cfg["roles_idioma"].get(IDIOMA_BASE, [])
+            if guild.get_role(rid) is not None
+        ]
+        ids_roles_espanol = {r.id for r in roles_espanol}
 
         idiomas_objetivo: Dict[str, List[discord.Role]] = {}
         for lang_code, role_ids in cfg["roles_idioma"].items():
-            if lang_code == base_code:
+            if lang_code == IDIOMA_BASE:
                 continue
             roles_validos = [
                 guild.get_role(rid)
                 for rid in role_ids
-                if guild.get_role(rid) is not None
+                if guild.get_role(rid) is not None and rid not in ids_roles_espanol
             ]
             if roles_validos:
                 idiomas_objetivo[lang_code] = roles_validos
@@ -559,7 +565,7 @@ def registrar_comandos(client: Bot) -> None:
         if not idiomas_objetivo:
             embed = embed_ui(
                 "Faltan roles",
-                "Usa `/anadir-rol-idioma` en otro idioma distinto al base.",
+                "Usa `/anadir-rol-idioma` en otro idioma distinto a Español.",
                 COLOR_AVISO,
                 guild,
             )
@@ -613,14 +619,19 @@ def registrar_comandos(client: Bot) -> None:
             if esta_excluido(canal, cfg["excluidos"]):
                 continue
 
-            # Si se indicaron categorías, solo duplica canales que pertenecen a esas categorías
-            # y mantiene cada espejo en su misma categoría original.
             if ids_filtradas:
                 if not canal.category or canal.category.id not in ids_filtradas:
                     continue
                 cat_base = canal.category
             else:
                 cat_base = canal.category
+
+            # Garantizar que los roles de Español siempre vean los canales base
+            for r_es in roles_espanol:
+                try:
+                    await canal.set_permissions(r_es, view_channel=True)
+                except discord.Forbidden:
+                    pass
 
             origen_id = str(canal.id)
             cfg["espejos"].setdefault(origen_id, {})
@@ -652,8 +663,9 @@ def registrar_comandos(client: Bot) -> None:
                     ),
                 }
 
+                # Ocultar los canales espejo a los demás idiomas y también a Español
                 roles_ids_actuales = {r.id for r in roles}
-                for rid in todos_roles_vinculados - roles_ids_actuales:
+                for rid in (todos_roles_vinculados | ids_roles_espanol) - roles_ids_actuales:
                     rol_otro = guild.get_role(rid)
                     if rol_otro:
                         overwrites_espejo[rol_otro] = discord.PermissionOverwrite(
@@ -781,6 +793,7 @@ def registrar_comandos(client: Bot) -> None:
             else "todas"
         )
         desc = (
+            f"Base: **Español** (sin duplicar)\n"
             f"Categorías: {cats_txt}\n"
             f"Creados: `{creados}` | Actualizados: `{actualizados}`\n"
             f"Historial: `{mensajes_copiados}`\n"
@@ -834,7 +847,7 @@ def registrar_comandos(client: Bot) -> None:
         for canal in list(guild.text_channels):
             es_registrado = canal.id in ids_espejos_json
             es_huerfano = incluir_huerfanos and any(
-                canal.name.endswith(f"-{code}") for code in CODIGOS_IDIOMA
+                canal.name.endswith(f"-{code}") for code in CODIGOS_ESPEJO
             )
             if not (es_registrado or es_huerfano):
                 continue
@@ -861,7 +874,9 @@ def registrar_comandos(client: Bot) -> None:
                 )
                 if not isinstance(canal_orig, discord.TextChannel):
                     continue
-                for role_ids in cfg.get("roles_idioma", {}).values():
+                for lang_code, role_ids in cfg.get("roles_idioma", {}).items():
+                    if lang_code == IDIOMA_BASE:
+                        continue
                     for rid in role_ids:
                         rol = roles_por_id.get(rid)
                         if not rol:
