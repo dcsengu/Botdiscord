@@ -8,7 +8,6 @@ from aiohttp import web
 import discord
 from discord import app_commands
 
-# 1. Definimos la clase primero
 class Bot(discord.Client):
     def __init__(self):
         intents = discord.Intents.default()
@@ -18,7 +17,6 @@ class Bot(discord.Client):
         self.tree = app_commands.CommandTree(self)
 
     async def on_ready(self):
-        # Sincronizar comandos con los servidores
         for guild in self.guilds:
             try:
                 self.tree.copy_global_to(guild=guild)
@@ -26,10 +24,9 @@ class Bot(discord.Client):
             except Exception as e:
                 print(f"Error syncing with {guild.name}: {e}")
 
-# 2. Creamos la instancia GLOBALMENTE para que los decoradores la encuentren
+# Instancia global
 bot = Bot()
 
-# Ahora sí, definimos los comandos usando 'bot'
 @bot.tree.command(name="ping", description="Comprueba si el bot está activo.")
 async def ping(interaction: discord.Interaction):
     await interaction.response.send_message(
@@ -39,7 +36,6 @@ async def ping(interaction: discord.Interaction):
 
 @bot.tree.command(name="porn", description="Elige una categoría y recibe un video aleatorio.")
 async def porn_command(interaction: discord.Interaction):
-    # Categorías basadas en iPornTV
     categorias = ["anal", "blowjob", "creampie", "ebony", "fisting", "gaming", "hentai", "lesbian", "mature", "milf", "orgy", "pov", "threesome", "teen", "hardcore"]
     
     class CategoriaSelect(discord.ui.Select):
@@ -54,12 +50,12 @@ async def porn_command(interaction: discord.Interaction):
             
             videos = await obtener_videos(url)
             if not videos:
-                await interaction.followup.send(f"No se encontraron videos para '{cat}'.")
+                # Mensaje de depuración útil
+                await interaction.followup.send(f"No se encontraron videos para '{cat}'. Verifica la consola de Render para ver detalles del error de scraping.")
                 return
             
             elegido = random.choice(videos)
             embed = discord.Embed(title=f"Video: {elegido['titulo']}", url=elegido['url'], color=discord.Color.purple())
-            # Imagen placeholder para evitar problemas de carga directa
             embed.set_image(url="https://via.placeholder.com/640x360.png?text=Click+en+el+título")
             await interaction.followup.send(embed=embed)
 
@@ -71,9 +67,12 @@ async def porn_command(interaction: discord.Interaction):
 async def porn_roblox_command(interaction: discord.Interaction):
     await interaction.response.send_message("Buscando videos de Roblox...", ephemeral=False)
     
-    videos = await obtener_videos("https://iporntv.net/t/roblox/")
+    # URL específica de Roblox
+    url_roblox = "https://iporntv.net/t/roblox/"
+    videos = await obtener_videos(url_roblox)
+    
     if not videos:
-        await interaction.followup.send("No se pudieron cargar los videos de Roblox.")
+        await interaction.followup.send("No se pudieron cargar los videos de Roblox. Revisa los logs de Render para ver si hubo un error de conexión o estructura HTML.")
         return
     
     elegido = random.choice(videos)
@@ -82,26 +81,42 @@ async def porn_roblox_command(interaction: discord.Interaction):
     await interaction.followup.send(embed=embed)
 
 async def obtener_videos(url: str) -> list:
-    """Extrae videos de una URL específica usando aiohttp."""
+    """Extrae videos de una URL específica usando aiohttp con headers básicos."""
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
+    }
+    
     async with aiohttp.ClientSession() as session:
         try:
-            async with session.get(url) as response:
+            async with session.get(url, headers=headers) as response:
                 if response.status == 200:
                     html = await response.text()
-                    # Regex simplificado para capturar enlaces y títulos comunes en iPornTV
-                    patrones = re.findall(r'<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>', html)
+                    
+                    # Regex más flexible para encontrar enlaces a videos
+                    # Busca <a href="/v/..." o <a href="...html"
+                    patrones = re.findall(r'<a[^>]+href="(/v/[^"]+|[^"]+\.html)"[^>]*>(.*?)</a>', html)
+                    
                     videos = []
                     for link, titulo in patrones:
-                        if '/v/' in link or '.html' in link:
-                            titulo_limpio = re.sub('<[^<]+>', '', titulo).strip()
-                            if len(titulo_limpio) > 5:
-                                videos.append({"titulo": titulo_limpio, "url": link})
+                        # Limpiar el título de etiquetas HTML anidadas
+                        titulo_limpio = re.sub('<[^<]+>', '', titulo).strip()
+                        
+                        # Filtrar títulos válidos
+                        if titulo_limpio and len(titulo_limpio) > 5:
+                            # Construir URL completa si es relativa
+                            if link.startswith('/'):
+                                full_link = f"https://iporntv.net{link}"
+                            else:
+                                full_link = link
+                            
+                            videos.append({"titulo": titulo_limpio, "url": full_link})
+                    
                     return videos
                 else:
-                    print(f"Error al acceder a {url}: {response.status}")
+                    print(f"Error HTTP al acceder a {url}: {response.status}")
                     return []
         except Exception as e:
-            print(f"Error de conexión: {e}")
+            print(f"Error de conexión al intentar obtener {url}: {e}")
             return []
 
 async def iniciar_web():
@@ -122,7 +137,6 @@ async def main():
     if not token:
         raise ValueError("Falta la variable de entorno DISCORD_TOKEN")
 
-    # Iniciar servidor web en segundo plano
     runner = await iniciar_web()
 
     try:
