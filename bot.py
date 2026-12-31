@@ -15,16 +15,35 @@ from discord import app_commands
 # ==========================================
 ARCHIVO_CONFIG = "config_servidor.json"
 
-IDIOMAS_DISPONIBLES: Dict[str, str] = {
-    "es": "Español",
-    "en": "Inglés (English)",
-    "pt": "Portugués (Português)",
-    "fr": "Francés (Français)",
-    "de": "Alemán (Deutsch)",
-    "it": "Italiano",
-    "ja": "Japonés (日本語)",
-    "ru": "Ruso (Русский)",
+IDIOMAS_DISPONIBLES: Dict[str, Tuple[str, str]] = {
+    "es": ("Español", "🇪🇸"),
+    "en": ("Inglés (English)", "🇺🇸"),
+    "pt": ("Portugués (Português)", "🇧🇷"),
+    "fr": ("Francés (Français)", "🇫🇷"),
+    "de": ("Alemán (Deutsch)", "🇩🇪"),
+    "it": ("Italiano", "🇮🇹"),
+    "ja": ("Japonés (日本語)", "🇯🇵"),
+    "ru": ("Ruso (Русский)", "🇷🇺"),
 }
+
+COLOR_PRIMARIO = 0x5865F2
+COLOR_EXITO = 0x23A55A
+COLOR_AVISO = 0xF0B232
+COLOR_ERROR = 0xDA373C
+
+
+def crear_embed(
+    titulo: str,
+    descripcion: str = "",
+    color: int = COLOR_PRIMARIO,
+    guild: Optional[discord.Guild] = None,
+) -> discord.Embed:
+    emb = discord.Embed(title=titulo, description=descripcion, color=color)
+    if guild and guild.icon:
+        emb.set_thumbnail(url=guild.icon.url)
+    emb.set_footer(text="Traductor Mirror • Render Ready")
+    return emb
+
 
 # ==========================================
 # PERSISTENCIA JSON
@@ -207,8 +226,19 @@ class TraductorBot(discord.Client):
             if not texto_traducido:
                 continue
 
+            _, bandera = IDIOMAS_DISPONIBLES.get(lang_code, ("", "🌐"))
+            embed = discord.Embed(
+                description=texto_traducido[:4000],
+                color=COLOR_PRIMARIO,
+            )
+            embed.set_author(
+                name=f"{message.author.display_name} • {bandera} {lang_code.upper()}",
+                icon_url=message.author.display_avatar.url,
+            )
+            embed.set_footer(text=f"Desde #{message.channel.name}")
+
             try:
-                await destino_ch.send(texto_traducido[:2000])
+                await destino_ch.send(embed=embed)
             except discord.Forbidden:
                 print(f"Sin permiso para escribir en canal espejo {destino_ch.id}")
             except Exception as e:
@@ -221,18 +251,56 @@ def registrar_comandos(client: TraductorBot) -> None:
     client._comandos_registrados = True
 
     opciones_idiomas = [
-        app_commands.Choice(name=nombre, value=codigo)
-        for codigo, nombre in IDIOMAS_DISPONIBLES.items()
+        app_commands.Choice(name=f"{bandera} {nombre}", value=codigo)
+        for codigo, (nombre, bandera) in IDIOMAS_DISPONIBLES.items()
     ]
 
-    # 1. /ping
+    # 1. /ayuda
+    @client.tree.command(
+        name="ayuda",
+        description="Muestra lo que puede hacer el bot y sus comandos.",
+    )
+    async def ayuda(interaction: discord.Interaction):
+        embed = crear_embed(
+            "🌐 Panel de Comandos — Traductor Mirror",
+            "Espejos automáticos con traducción en tiempo real y control de permisos por rol.",
+            COLOR_PRIMARIO,
+            interaction.guild,
+        )
+        embed.add_field(
+            name="⚙️ Configuración",
+            value=(
+                "`/anadir-rol-idioma` — Vincula un rol a un idioma.\n"
+                "`/veridiomas` — Lista los 8 idiomas y roles activos.\n"
+                "`/excluir-canal` — Excluye/incluye canales o categorías (múltiples).\n"
+                "`/ver-excluidos` — Muestra lo excluido."
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name="🪞 Espejos y Traducción",
+            value=(
+                "`/duplicar-canales` — Crea espejos en categorías indicadas (coma) o detecta la categoría del canal.\n"
+                "`/idioma` — Traduce nombres y temas de canales no excluidos.\n"
+                "`/ping` — Estado y latencia del bot."
+            ),
+            inline=False,
+        )
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    # 2. /ping
     @client.tree.command(name="ping", description="Comprueba si el bot está activo.")
     async def ping(interaction: discord.Interaction):
-        await interaction.response.send_message(
-            f"pong ({round(client.latency * 1000)} ms)", ephemeral=True
+        ms = round(client.latency * 1000)
+        embed = crear_embed(
+            "🏓 Pong",
+            f"Latencia actual: **`{ms} ms`**\nIntents privilegiados: **`{'Sí' if client.intents_privilegiados else 'No'}`**",
+            COLOR_EXITO,
+            interaction.guild,
         )
+        await interaction.response.send_message(embed=embed, ephemeral=True)
 
-    # 2. /anadir-rol-idioma
+    # 3. /anadir-rol-idioma
     @client.tree.command(
         name="anadir-rol-idioma",
         description="Vincula un rol del servidor con un idioma.",
@@ -251,12 +319,16 @@ def registrar_comandos(client: TraductorBot) -> None:
             roles_lang.append(rol.id)
         actualizar_guild_cfg(interaction.guild_id, cfg)
 
-        await interaction.response.send_message(
-            f"Rol {rol.mention} vinculado con **{idioma.name}** (`{idioma.value}`).",
-            ephemeral=True,
+        nombre, bandera = IDIOMAS_DISPONIBLES[idioma.value]
+        embed = crear_embed(
+            "✅ Rol vinculado",
+            f"{rol.mention} ahora está vinculado a **{bandera} {nombre}** (`{idioma.value}`).",
+            COLOR_EXITO,
+            interaction.guild,
         )
+        await interaction.response.send_message(embed=embed, ephemeral=True)
 
-    # 3. /veridiomas
+    # 4. /veridiomas
     @client.tree.command(
         name="veridiomas",
         description="Muestra los idiomas disponibles y los roles vinculados.",
@@ -264,20 +336,28 @@ def registrar_comandos(client: TraductorBot) -> None:
     async def veridiomas(interaction: discord.Interaction):
         cfg = obtener_guild_cfg(interaction.guild_id)
         lineas = []
-        for codigo, nombre in IDIOMAS_DISPONIBLES.items():
+        for codigo, (nombre, bandera) in IDIOMAS_DISPONIBLES.items():
             role_ids = cfg["roles_idioma"].get(codigo, [])
             menciones = [
-                f"<@&{rid}>" for rid in role_ids if interaction.guild.get_role(rid)
+                f"<@&{rid}>"
+                for rid in role_ids
+                if interaction.guild and interaction.guild.get_role(rid)
             ]
-            roles_txt = ", ".join(menciones) if menciones else "*Sin rol vinculado*"
-            lineas.append(f"• **{nombre}** (`{codigo}`): {roles_txt}")
+            roles_txt = ", ".join(menciones) if menciones else "*Sin rol*"
+            lineas.append(f"{bandera} **{nombre}** (`{codigo}`) → {roles_txt}")
 
-        await interaction.response.send_message("\n".join(lineas), ephemeral=True)
+        embed = crear_embed(
+            "🌍 Idiomas y Roles",
+            "\n".join(lineas),
+            COLOR_PRIMARIO,
+            interaction.guild,
+        )
+        await interaction.response.send_message(embed=embed, ephemeral=True)
 
-    # 4. /excluir-canal
+    # 5. /excluir-canal
     @client.tree.command(
         name="excluir-canal",
-        description="Excluye o reincorpora uno o varios canales/categorías (ej: #general #general-english).",
+        description="Excluye o reincorpora uno o varios canales/categorías.",
     )
     @app_commands.describe(
         canales="Menciones (#canal), IDs o nombres separados por espacio o coma",
@@ -293,10 +373,13 @@ def registrar_comandos(client: TraductorBot) -> None:
         encontrados, no_encontrados = resolver_canales_entrada(guild, canales)
 
         if not encontrados:
-            await interaction.response.send_message(
+            embed = crear_embed(
+                "⚠️ Sin coincidencias",
                 f"No encontré ningún canal válido en: `{canales}`.",
-                ephemeral=True,
+                COLOR_AVISO,
+                guild,
             )
+            await interaction.response.send_message(embed=embed, ephemeral=True)
             return
 
         cfg = obtener_guild_cfg(guild.id)
@@ -314,45 +397,53 @@ def registrar_comandos(client: TraductorBot) -> None:
 
         actualizar_guild_cfg(guild.id, cfg)
 
-        estado = "excluidos" if excluir else "incluidos nuevamente"
-        msg = f"Canales {estado}: {', '.join(afectados)}."
+        estado = "Excluidos" if excluir else "Reincorporados"
+        desc = f"**{estado}:** {', '.join(afectados)}"
         if no_encontrados:
-            msg += f"\nNo encontrados: {', '.join(f'`{x}`' for x in no_encontrados)}."
+            desc += f"\n**No encontrados:** {', '.join(f'`{x}`' for x in no_encontrados)}"
 
-        await interaction.response.send_message(msg, ephemeral=True)
+        embed = crear_embed("🛡️ Exclusiones actualizadas", desc, COLOR_EXITO, guild)
+        await interaction.response.send_message(embed=embed, ephemeral=True)
 
-    # 5. /ver-excluidos
+    # 6. /ver-excluidos
     @client.tree.command(
         name="ver-excluidos",
-        description="Lista los canales y categorías excluidos de traducción/duplicación.",
+        description="Lista los canales y categorías excluidos.",
     )
     async def ver_excluidos(interaction: discord.Interaction):
         cfg = obtener_guild_cfg(interaction.guild_id)
         if not cfg["excluidos"]:
-            await interaction.response.send_message(
-                "No hay canales ni categorías excluidos.", ephemeral=True
+            embed = crear_embed(
+                "🛡️ Exclusiones",
+                "No hay canales ni categorías excluidos.",
+                COLOR_PRIMARIO,
+                interaction.guild,
             )
+            await interaction.response.send_message(embed=embed, ephemeral=True)
             return
 
         items = []
         for cid in cfg["excluidos"]:
-            ch = interaction.guild.get_channel(cid)
+            ch = interaction.guild.get_channel(cid) if interaction.guild else None
             items.append(f"• {ch.mention if ch else f'ID `{cid}`'}")
 
-        await interaction.response.send_message(
-            "**Canales/categorías excluidos:**\n" + "\n".join(items),
-            ephemeral=True,
+        embed = crear_embed(
+            "🛡️ Canales / Categorías Excluidos",
+            "\n".join(items),
+            COLOR_PRIMARIO,
+            interaction.guild,
         )
+        await interaction.response.send_message(embed=embed, ephemeral=True)
 
-    # 6. /duplicar-canales
+    # 7. /duplicar-canales
     @client.tree.command(
         name="duplicar-canales",
-        description="Crea espejos en Información: solo su rol ve el espejo y no ve el original.",
+        description="Crea espejos en categorías indicadas (coma) o detecta la categoría del canal.",
     )
     @app_commands.describe(
         idioma_base="Idioma principal del servidor (no se duplicará ese idioma)",
         ocultar_origen="Oculta el canal original a los roles de idioma vinculados",
-        categoria="Nombre de categoría destino (por defecto: Información)",
+        categorias="Opcional: nombres separados por coma (ej: Información, Comunidad)",
     )
     @app_commands.choices(idioma_base=opciones_idiomas)
     @app_commands.checks.has_permissions(manage_channels=True)
@@ -360,7 +451,7 @@ def registrar_comandos(client: TraductorBot) -> None:
         interaction: discord.Interaction,
         idioma_base: Optional[app_commands.Choice[str]] = None,
         ocultar_origen: bool = True,
-        categoria: Optional[str] = "Información",
+        categorias: Optional[str] = None,
     ):
         await interaction.response.defer(ephemeral=True)
         guild = interaction.guild
@@ -372,42 +463,64 @@ def registrar_comandos(client: TraductorBot) -> None:
             if lang_code == base_code:
                 continue
             roles_validos = [
-                guild.get_role(rid) for rid in role_ids if guild.get_role(rid) is not None
+                guild.get_role(rid)
+                for rid in role_ids
+                if guild.get_role(rid) is not None
             ]
             if roles_validos:
                 idiomas_objetivo[lang_code] = roles_validos
 
         if not idiomas_objetivo:
-            await interaction.followup.send(
-                "No hay roles vinculados para otros idiomas distintos al idioma base. "
-                "Usa primero `/anadir-rol-idioma`.",
-                ephemeral=True,
+            embed = crear_embed(
+                "⚠️ Sin roles configurados",
+                "Vincula al menos un rol a un idioma distinto al base con `/anadir-rol-idioma`.",
+                COLOR_AVISO,
+                guild,
             )
+            await interaction.followup.send(embed=embed, ephemeral=True)
             return
 
-        nombre_buscado = (categoria or "Información").strip().lower()
-        categoria_destino = discord.utils.find(
-            lambda c: c.name.strip().lower() == nombre_buscado,
+        categoria_respaldo = discord.utils.find(
+            lambda c: c.name.strip().lower() in {"información", "informacion"},
             guild.categories,
         )
-        if categoria_destino is None and nombre_buscado in {"información", "informacion"}:
-            categoria_destino = discord.utils.find(
-                lambda c: c.name.strip().lower() in {"información", "informacion"},
-                guild.categories,
-            )
 
-        if categoria_destino is None:
-            await interaction.followup.send(
-                f"No encontré la categoría **{categoria or 'Información'}** en el servidor.",
-                ephemeral=True,
-            )
-            return
+        categorias_filtradas: List[discord.CategoryChannel] = []
+        if categorias and categorias.strip():
+            nombres = [n.strip().lower() for n in categorias.split(",") if n.strip()]
+            vistos = set()
+            for nombre in nombres:
+                cat = discord.utils.find(
+                    lambda c: c.name.strip().lower() == nombre,
+                    guild.categories,
+                )
+                if cat is None and nombre in {"información", "informacion"}:
+                    cat = categoria_respaldo
+                if cat is not None and cat.id not in vistos:
+                    vistos.add(cat.id)
+                    categorias_filtradas.append(cat)
+
+            if not categorias_filtradas:
+                embed = crear_embed(
+                    "⚠️ Categoría no encontrada",
+                    f"No encontré ninguna categoría con ese nombre: **{categorias}**.",
+                    COLOR_AVISO,
+                    guild,
+                )
+                await interaction.followup.send(embed=embed, ephemeral=True)
+                return
+
+        ids_filtradas = {c.id for c in categorias_filtradas}
+        respaldo_filtro = (
+            categorias_filtradas[0] if categorias_filtradas else categoria_respaldo
+        )
 
         todos_roles_vinculados = set()
         for rids in cfg["roles_idioma"].values():
             todos_roles_vinculados.update(rids)
 
         creados = 0
+        actualizados = 0
         origenes_ocultos = 0
         fallos_origen = 0
 
@@ -419,6 +532,15 @@ def registrar_comandos(client: TraductorBot) -> None:
             if esta_excluido(canal, cfg["excluidos"]):
                 continue
 
+            if ids_filtradas:
+                categoria_destino = (
+                    canal.category
+                    if canal.category and canal.category.id in ids_filtradas
+                    else respaldo_filtro
+                )
+            else:
+                categoria_destino = canal.category or categoria_respaldo
+
             origen_id = str(canal.id)
             cfg["espejos"].setdefault(origen_id, {})
 
@@ -426,7 +548,6 @@ def registrar_comandos(client: TraductorBot) -> None:
                 if len(guild.channels) >= 495:
                     break
 
-                # 1. Ocultar el canal original a los roles de este idioma
                 if ocultar_origen:
                     for r in roles:
                         try:
@@ -435,7 +556,6 @@ def registrar_comandos(client: TraductorBot) -> None:
                         except discord.Forbidden:
                             fallos_origen += 1
 
-                # 2. Permisos estrictos del espejo: solo `roles` ven este canal
                 overwrites_espejo = {
                     guild.default_role: discord.PermissionOverwrite(view_channel=False),
                     guild.me: discord.PermissionOverwrite(
@@ -474,6 +594,7 @@ def registrar_comandos(client: TraductorBot) -> None:
                             category=categoria_destino,
                             overwrites=overwrites_espejo,
                         )
+                        actualizados += 1
                     except discord.Forbidden:
                         pass
                     continue
@@ -492,10 +613,17 @@ def registrar_comandos(client: TraductorBot) -> None:
                         overwrites=overwrites_espejo,
                     )
                 except discord.Forbidden:
-                    await interaction.followup.send(
-                        f"Sin permisos (50013) para crear **{nombre_final}** en **{categoria_destino.name}**.",
-                        ephemeral=True,
+                    nombre_cat_err = (
+                        categoria_destino.name if categoria_destino else "sin categoría"
                     )
+                    embed = crear_embed(
+                        "❌ Sin permisos (50013)",
+                        f"No pude crear **{nombre_final}** en **{nombre_cat_err}**. "
+                        "Sube el rol del bot y activa **Administrar canales**.",
+                        COLOR_ERROR,
+                        guild,
+                    )
+                    await interaction.followup.send(embed=embed, ephemeral=True)
                     return
 
                 cfg["espejos"][origen_id][lang_code] = nuevo_canal.id
@@ -505,18 +633,23 @@ def registrar_comandos(client: TraductorBot) -> None:
                 await asyncio.sleep(0.6)
 
         actualizar_guild_cfg(guild.id, cfg)
-        extra = (
-            f" | Sin permiso en {fallos_origen} ajustes de origen"
-            if fallos_origen
-            else ""
+        cats_txt = (
+            ", ".join(c.name for c in categorias_filtradas)
+            if categorias_filtradas
+            else "Auto (categoría del canal)"
         )
-        await interaction.followup.send(
-            f"Listo en **{categoria_destino.name}**. Espejos creados: **{creados}** | "
-            f"Bloqueos en origen: **{origenes_ocultos}**{extra}.",
-            ephemeral=True,
+        embed = crear_embed(
+            "🪞 Duplicación completada",
+            f"**Modo categoría:** {cats_txt}\n"
+            f"**Espejos creados:** `{creados}` | **Actualizados:** `{actualizados}`\n"
+            f"**Bloqueos en origen:** `{origenes_ocultos}`"
+            + (f" | **Sin permiso:** `{fallos_origen}`" if fallos_origen else ""),
+            COLOR_EXITO if fallos_origen == 0 else COLOR_AVISO,
+            guild,
         )
+        await interaction.followup.send(embed=embed, ephemeral=True)
 
-    # 7. /idioma
+    # 8. /idioma
     @client.tree.command(
         name="idioma",
         description="Traduce nombres y temas de canales no excluidos a un idioma.",
@@ -541,10 +674,13 @@ def registrar_comandos(client: TraductorBot) -> None:
                     break
 
         if not destino:
-            await interaction.followup.send(
-                "Indica un `idioma` o asígnate primero un rol vinculado con `/anadir-rol-idioma`.",
-                ephemeral=True,
+            embed = crear_embed(
+                "⚠️ Idioma no definido",
+                "Indica `idioma` o asígnate un rol vinculado con `/anadir-rol-idioma`.",
+                COLOR_AVISO,
+                guild,
             )
+            await interaction.followup.send(embed=embed, ephemeral=True)
             return
 
         actualizados = 0
@@ -569,10 +705,14 @@ def registrar_comandos(client: TraductorBot) -> None:
             except Exception as e:
                 print(f"No se pudo editar {canal.id}: {e}")
 
-        await interaction.followup.send(
-            f"Canales traducidos a **{IDIOMAS_DISPONIBLES.get(destino, destino)}**: **{actualizados}**.",
-            ephemeral=True,
+        nombre_lang, bandera = IDIOMAS_DISPONIBLES.get(destino, (destino, "🌐"))
+        embed = crear_embed(
+            "🌍 Canales actualizados",
+            f"Idioma: **{bandera} {nombre_lang}**\nCanales editados: **`{actualizados}`**",
+            COLOR_EXITO,
+            guild,
         )
+        await interaction.followup.send(embed=embed, ephemeral=True)
 
     @client.tree.error
     async def on_app_command_error(
@@ -584,16 +724,17 @@ def registrar_comandos(client: TraductorBot) -> None:
         elif isinstance(original, discord.Forbidden):
             msg = (
                 "Discord devolvió **403 Missing Permissions**. "
-                "Asigna **Administrar canales** al rol del bot y súbelo en la jerarquía."
+                "Asigna **Administrar canales** al rol del bot y súbelo por encima de los roles de idioma."
             )
         else:
             msg = f"Error ejecutando el comando: `{error}`"
 
+        embed = crear_embed("❌ Error", msg, COLOR_ERROR, interaction.guild)
         try:
             if interaction.response.is_done():
-                await interaction.followup.send(msg, ephemeral=True)
+                await interaction.followup.send(embed=embed, ephemeral=True)
             else:
-                await interaction.response.send_message(msg, ephemeral=True)
+                await interaction.response.send_message(embed=embed, ephemeral=True)
         except discord.HTTPException as exc:
             print(f"Error enviando respuesta de error: {exc}")
 
