@@ -4,6 +4,7 @@ import random
 import traceback
 
 import discord
+from discord import app_commands
 from aiohttp import web
 from bs4 import BeautifulSoup
 import requests
