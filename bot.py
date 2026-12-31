@@ -1,14 +1,10 @@
 import asyncio
 import os
 import random
-import re
-import aiohttp
-from aiohttp import web
-
 import discord
 from discord import app_commands
 
-# 1. Definimos la clase primero
+# 1. Definimos la clase del Bot
 class Bot(discord.Client):
     def __init__(self, **kwargs):
         intents = discord.Intents.default()
@@ -18,6 +14,7 @@ class Bot(discord.Client):
         self.tree = app_commands.CommandTree(self)
 
     async def on_ready(self):
+        print(f'Logged in as {self.user}')
         for guild in self.guilds:
             try:
                 self.tree.copy_global_to(guild=guild)
@@ -25,10 +22,9 @@ class Bot(discord.Client):
             except Exception as e:
                 print(f"Error syncing with {guild.name}: {e}")
 
-# 2. Creamos la instancia de bot DESPUÉS de definir la clase
+# 2. Creamos la instancia
 bot = Bot()
 
-# 3. Ahora sí puedes usar @bot.tree.command sin errores
 @bot.tree.command(name="ping", description="Comprueba si el bot está activo.")
 async def ping(interaction: discord.Interaction):
     await interaction.response.send_message(
@@ -46,12 +42,19 @@ async def porn_command(interaction: discord.Interaction):
     categoria = random.choice(categorias)
     url_base = f"https://www.eporner.com/browse-videos/{categoria}/"
     
-    await interaction.response.send_message(
-        f"Aquí tienes un video de **{categoria}**:\n\n{url_base}",
-        ephemeral=False
+    # Creamos un Embed para que se vea más profesional
+    embed = discord.Embed(
+        title=f"Video de: {categoria.title()}",
+        description=f"Aquí tienes un video seleccionado para ti.",
+        color=discord.Color.purple()
     )
+    embed.set_url(url_base)
+    # Opcional: Añadir una imagen de portada si consigues una URL de imagen directa
+    # embed.set_thumbnail(url="URL_DE_UNA_IMAGEN") 
+    
+    await interaction.response.send_message(embed=embed)
 
-# 4. Ejecución final
+# 3. Ejecución final
 try:
     token = os.getenv('DISCORD_TOKEN')
     if not token:
