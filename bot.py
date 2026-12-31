@@ -154,17 +154,19 @@ class TraductorBot(discord.Client):
             return
         self._sincronizado = True
 
+        # 1. Limpiar comandos globales viejos para evitar duplicados
         try:
             self.tree.clear_commands(guild=None)
             await self.tree.sync()
         except Exception as e:
             print(f"Aviso limpiando comandos globales: {e}")
 
-        registrar_comandos(self, limpiar_antes=True)
+        # 2. Sincronizar comandos base en cada servidor actual
         for guild in self.guilds:
             try:
+                self.tree.copy_global_to(guild=guild)
                 await self.tree.sync(guild=guild)
-                print(f"Comandos sincronizados (sin duplicados) en: {guild.name} ({guild.id})")
+                print(f"Comandos sincronizados en: {guild.name} ({guild.id})")
             except Exception as e:
                 print(f"Error sincronizando en {guild.id}: {e}")
 
@@ -180,8 +182,9 @@ class TraductorBot(discord.Client):
 
     async def on_guild_join(self, guild: discord.Guild):
         try:
-            registrar_comandos(self, limpiar_antes=True)
+            self.tree.copy_global_to(guild=guild)
             await self.tree.sync(guild=guild)
+            print(f"Comandos sincronizados al entrar a: {guild.name} ({guild.id})")
         except Exception as e:
             print(f"Error sincronizando al entrar a {guild.id}: {e}")
 
@@ -222,12 +225,8 @@ class TraductorBot(discord.Client):
                 print(f"Error enviando traducción a {destino_ch.id}: {e}")
 
 
-def registrar_comandos(client: TraductorBot, limpiar_antes: bool = False) -> None:
-    if limpiar_antes:
-        for guild in client.guilds:
-            client.tree.clear_commands(guild=guild)
-
-    if client.tree.get_command("ping") is not None and not limpiar_antes:
+def registrar_comandos(client: TraductorBot) -> None:
+    if client.tree.get_command("ping") is not None:
         return
 
     opciones_idiomas = [
