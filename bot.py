@@ -166,7 +166,6 @@ class TraductorBot(discord.Client):
                 "Activa 'Message Content Intent' y 'Server Members Intent' en el Developer Portal."
             )
 
-        # Limpia comandos globales viejos en Discord (una sola vez por arranque)
         try:
             await self.http.bulk_upsert_global_commands(self.application_id, [])
             print("Comandos globales viejos limpiados.")
@@ -348,11 +347,12 @@ def registrar_comandos(client: TraductorBot) -> None:
     # 6. /duplicar-canales
     @client.tree.command(
         name="duplicar-canales",
-        description="Crea canales espejo privados por rol y oculta el origen a roles de idioma.",
+        description="Crea espejos en Información: solo su rol ve el espejo y no ve el original.",
     )
     @app_commands.describe(
         idioma_base="Idioma principal del servidor (no se duplicará ese idioma)",
-        ocultar_origen="Oculta los canales originales a los roles de idioma vinculados",
+        ocultar_origen="Oculta el canal original a los roles de idioma vinculados",
+        categoria="Nombre de categoría destino (por defecto: Información)",
     )
     @app_commands.choices(idioma_base=opciones_idiomas)
     @app_commands.checks.has_permissions(manage_channels=True)
@@ -360,6 +360,7 @@ def registrar_comandos(client: TraductorBot) -> None:
         interaction: discord.Interaction,
         idioma_base: Optional[app_commands.Choice[str]] = None,
         ocultar_origen: bool = True,
+        categoria: Optional[str] = "Información",
     ):
         await interaction.response.defer(ephemeral=True)
         guild = interaction.guild
@@ -384,78 +385,97 @@ def registrar_comandos(client: TraductorBot) -> None:
             )
             return
 
+        nombre_buscado = (categoria or "Información").strip().lower()
+        categoria_destino = discord.utils.find(
+            lambda c: c.name.strip().lower() == nombre_buscado,
+            guild.categories,
+        )
+        if categoria_destino is None and nombre_buscado in {"información", "informacion"}:
+            categoria_destino = discord.utils.find(
+                lambda c: c.name.strip().lower() in {"información", "informacion"},
+                guild.categories,
+            )
+
+        if categoria_destino is None:
+            await interaction.followup.send(
+                f"No encontré la categoría **{categoria or 'Información'}** en el servidor.",
+                ephemeral=True,
+            )
+            return
+
         todos_roles_vinculados = set()
         for rids in cfg["roles_idioma"].values():
             todos_roles_vinculados.update(rids)
 
         creados = 0
         origenes_ocultos = 0
+        fallos_origen = 0
 
-        for lang_code, roles in idiomas_objetivo.items():
-            if len(guild.channels) >= 490:
+        for canal in list(guild.text_channels):
+            if len(guild.channels) >= 495:
                 break
+            if canal.id in cfg["espejos_ids"]:
+                continue
+            if esta_excluido(canal, cfg["excluidos"]):
+                continue
 
-            nombre_cat = f"🌐 {IDIOMAS_DISPONIBLES.get(lang_code, lang_code)}"
-            overwrites_cat = {
-                guild.default_role: discord.PermissionOverwrite(view_channel=False),
-                guild.me: discord.PermissionOverwrite(
-                    view_channel=True, send_messages=True, manage_channels=True
-                ),
-            }
+            origen_id = str(canal.id)
+            cfg["espejos"].setdefault(origen_id, {})
 
-            roles_ids_actuales = {r.id for r in roles}
-            for rid in todos_roles_vinculados - roles_ids_actuales:
-                rol_otro = guild.get_role(rid)
-                if rol_otro:
-                    overwrites_cat[rol_otro] = discord.PermissionOverwrite(view_channel=False)
-
-            for r in roles:
-                overwrites_cat[r] = discord.PermissionOverwrite(
-                    view_channel=True,
-                    send_messages=False,
-                    read_message_history=True,
-                )
-
-            try:
-                categoria = discord.utils.get(guild.categories, name=nombre_cat)
-                if categoria is None:
-                    categoria = await guild.create_category(
-                        name=nombre_cat, overwrites=overwrites_cat
-                    )
-                else:
-                    await categoria.edit(overwrites=overwrites_cat)
-            except discord.Forbidden:
-                await interaction.followup.send(
-                    f"Sin permisos (50013) para crear/editar la categoría **{nombre_cat}**.",
-                    ephemeral=True,
-                )
-                return
-
-            for canal in list(guild.text_channels):
+            for lang_code, roles in idiomas_objetivo.items():
                 if len(guild.channels) >= 495:
                     break
-                if canal.id in cfg["espejos_ids"]:
-                    continue
-                if esta_excluido(canal, cfg["excluidos"]):
-                    continue
 
+                # 1. Ocultar el canal original a los roles de este idioma
                 if ocultar_origen:
-                    try:
-                        for rid in todos_roles_vinculados:
-                            rol_vinculado = guild.get_role(rid)
-                            if rol_vinculado:
-                                await canal.set_permissions(
-                                    rol_vinculado, view_channel=False
-                                )
-                        origenes_ocultos += 1
-                    except discord.Forbidden:
-                        pass
+                    for r in roles:
+                        try:
+                            await canal.set_permissions(r, view_channel=False)
+                            origenes_ocultos += 1
+                        except discord.Forbidden:
+                            fallos_origen += 1
 
-                origen_id = str(canal.id)
-                cfg["espejos"].setdefault(origen_id, {})
+                # 2. Permisos estrictos del espejo: solo `roles` ven este canal
+                overwrites_espejo = {
+                    guild.default_role: discord.PermissionOverwrite(view_channel=False),
+                    guild.me: discord.PermissionOverwrite(
+                        view_channel=True,
+                        send_messages=True,
+                        manage_channels=True,
+                        manage_permissions=True,
+                    ),
+                }
+
+                roles_ids_actuales = {r.id for r in roles}
+                for rid in todos_roles_vinculados - roles_ids_actuales:
+                    rol_otro = guild.get_role(rid)
+                    if rol_otro:
+                        overwrites_espejo[rol_otro] = discord.PermissionOverwrite(
+                            view_channel=False
+                        )
+
+                for r in roles:
+                    overwrites_espejo[r] = discord.PermissionOverwrite(
+                        view_channel=True,
+                        send_messages=False,
+                        read_message_history=True,
+                    )
 
                 espejo_existente_id = cfg["espejos"][origen_id].get(lang_code)
-                if espejo_existente_id and guild.get_channel(espejo_existente_id):
+                espejo_existente = (
+                    guild.get_channel(espejo_existente_id)
+                    if espejo_existente_id
+                    else None
+                )
+
+                if isinstance(espejo_existente, discord.TextChannel):
+                    try:
+                        await espejo_existente.edit(
+                            category=categoria_destino,
+                            overwrites=overwrites_espejo,
+                        )
+                    except discord.Forbidden:
+                        pass
                     continue
 
                 nombre_trad = await traducir_texto(canal.name, lang_code)
@@ -467,13 +487,13 @@ def registrar_comandos(client: TraductorBot) -> None:
                 try:
                     nuevo_canal = await guild.create_text_channel(
                         name=nombre_final,
-                        category=categoria,
+                        category=categoria_destino,
                         topic=tema_trad[:1024] if tema_trad else None,
-                        overwrites=overwrites_cat,
+                        overwrites=overwrites_espejo,
                     )
                 except discord.Forbidden:
                     await interaction.followup.send(
-                        f"Sin permisos (50013) para crear el canal **{nombre_final}**.",
+                        f"Sin permisos (50013) para crear **{nombre_final}** en **{categoria_destino.name}**.",
                         ephemeral=True,
                     )
                     return
@@ -485,9 +505,14 @@ def registrar_comandos(client: TraductorBot) -> None:
                 await asyncio.sleep(0.6)
 
         actualizar_guild_cfg(guild.id, cfg)
+        extra = (
+            f" | Sin permiso en {fallos_origen} ajustes de origen"
+            if fallos_origen
+            else ""
+        )
         await interaction.followup.send(
-            f"Listo. Canales espejo creados: **{creados}** | "
-            f"Canales origen ajustados: **{origenes_ocultos}**.",
+            f"Listo en **{categoria_destino.name}**. Espejos creados: **{creados}** | "
+            f"Bloqueos en origen: **{origenes_ocultos}**{extra}.",
             ephemeral=True,
         )
 
