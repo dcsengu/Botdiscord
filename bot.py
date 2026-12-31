@@ -10,7 +10,7 @@ from discord import app_commands
 from aiohttp import web
 
 class Bot(discord.Client):
-    def __init__(self *, con_intents: bool = True):
+    def __init__(self, con_intents: bool = True):
         intents = discord.Intents.default()
         if con_intents:
             intents.message_content = True
@@ -58,12 +58,10 @@ async def obtener_videos(url: str) -> list:
                 if response.status == 200:
                     html = await response.text()
                     # Regex simplificado para capturar enlaces y títulos comunes en iPornTV
-                    # Busca etiquetas <a> que contengan /v/ o .html en el href
                     patrones = re.findall(r'<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>', html)
                     videos = []
                     for link, titulo in patrones:
                         if '/v/' in link or '.html' in link:
-                            # Limpia el título de etiquetas HTML anidadas
                             titulo_limpio = re.sub('<[^<]+>', '', titulo).strip()
                             if len(titulo_limpio) > 5:
                                 videos.append({"titulo": titulo_limpio, "url": link})
@@ -84,7 +82,6 @@ async def ping(interaction: discord.Interaction):
 
 @bot.tree.command(name="porn", description="Elige una categoría y recibe un video aleatorio.")
 async def porn_command(interaction: discord.Interaction):
-    # Opciones predefinidas basadas en la web
     categorias = ["anal", "blowjob", "creampie", "ebony", "fisting", "gaming", "hentai", "lesbian", "mature", "milf", "orgy", "pov", "threesome", "teen", "hardcore"]
     
     class CategoriaSelect(discord.ui.Select):
@@ -127,41 +124,3 @@ async def porn_roblox_command(interaction: discord.Interaction):
 
 async def main():
     token = os.environ.get("DISCORD_TOKEN", "").strip()
-    if not token:
-        raise RuntimeError("Falta DISCORD_TOKEN en variables de entorno.")
-
-    runner = await iniciar_web()
-    try:
-        while True:
-            client = Bot(con_intents=True)
-            
-            # Registramos los comandos globales (opcional, pero útil para pruebas)
-            client.tree.command(name="ping")(ping)
-            client.tree.command(name="porn")(porn_command)
-            client.tree.command(name="pornroblox")(porn_roblox_command)
-
-            try:
-                await client.start(token, reconnect=True)
-            except discord.errors.PrivilegedIntentsRequired:
-                await client.close()
-                client = Bot(con_intents=False)
-                
-                # Re-registro de comandos si es necesario
-                client.tree.command(name="ping")(ping)
-                client.tree.command(name="porn")(porn_command)
-                client.tree.command(name="pornroblox")(porn_roblox_command)
-                
-                await client.start(token, reconnect=True)
-    except Exception:
-        traceback.print_exc()
-    finally:
-        if not client.is_closed():
-            await client.close()
-        await asyncio.sleep(5)
-        await runner.cleanup()
-
-if __name__ == "__main__":
-    try:
-        asyncio.run(main())
-    except KeyboardInterrupt:
-        pass
