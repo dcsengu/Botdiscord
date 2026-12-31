@@ -15,7 +15,7 @@ async def on_ready():
     await tree.sync()
     print(f"Conectado como {client.user}")
 
-token = os.environ.get("8d970dcc550b583936eca22cdcdd45ec68d2ab1c762541c6a48610257c43c5f7")
+token = os.environ.get("DISCORD_TOKEN")
 if not token:
     raise RuntimeError("Falta configurar DISCORD_TOKEN en Environment Variables")
 
