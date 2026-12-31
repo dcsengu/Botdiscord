@@ -49,10 +49,10 @@ def obtener_guild_cfg(guild_id: int) -> dict:
     gid = str(guild_id)
     if gid not in data:
         data[gid] = {
-            "roles_idioma": {},   # {"es": [role_id, ...], "en": [...]}
-            "excluidos": [],      # [channel_id / category_id, ...]
-            "espejos": {},        # {"canal_origen_id": {"en": canal_espejo_id, ...}}
-            "espejos_ids": [],    # IDs de canales espejo para evitar bucles
+            "roles_idioma": {},
+            "excluidos": [],
+            "espejos": {},
+            "espejos_ids": [],
         }
         guardar_config(data)
     else:
@@ -147,46 +147,37 @@ class TraductorBot(discord.Client):
         super().__init__(intents=intents)
         self.tree = app_commands.CommandTree(self)
         self.intents_privilegiados = con_intents_privilegiados
-        self._sincronizado = False
+        self._comandos_registrados = False
 
-    async def sincronizar_comandos(self) -> None:
-        if self._sincronizado:
-            return
-        self._sincronizado = True
-
-        # 1. Limpiar comandos globales viejos para evitar duplicados
+    async def sincronizar_comandos_guild(self, guild: discord.Guild) -> None:
         try:
-            self.tree.clear_commands(guild=None)
-            await self.tree.sync()
+            self.tree.clear_commands(guild=guild)
+            self.tree.copy_global_to(guild=guild)
+            synced = await self.tree.sync(guild=guild)
+            print(f"Sincronizados {len(synced)} comandos en {guild.name} ({guild.id})")
         except Exception as e:
-            print(f"Aviso limpiando comandos globales: {e}")
-
-        # 2. Sincronizar comandos base en cada servidor actual
-        for guild in self.guilds:
-            try:
-                self.tree.copy_global_to(guild=guild)
-                await self.tree.sync(guild=guild)
-                print(f"Comandos sincronizados en: {guild.name} ({guild.id})")
-            except Exception as e:
-                print(f"Error sincronizando en {guild.id}: {e}")
+            print(f"Error sincronizando en {guild.id}: {e}")
 
     async def on_ready(self):
         print(f"Conectado como {self.user} (ID: {self.user.id})")
         if not self.intents_privilegiados:
             print(
                 "AVISO: El bot inició sin Privileged Intents. "
-                "Activa 'Message Content Intent' y 'Server Members Intent' en el Discord Developer Portal "
-                "para traducir mensajes automáticamente."
+                "Activa 'Message Content Intent' y 'Server Members Intent' en el Developer Portal."
             )
-        await self.sincronizar_comandos()
+
+        # Limpia comandos globales viejos en Discord (una sola vez por arranque)
+        try:
+            await self.http.bulk_upsert_global_commands(self.application_id, [])
+            print("Comandos globales viejos limpiados.")
+        except Exception as e:
+            print(f"Aviso limpiando globales: {e}")
+
+        for guild in self.guilds:
+            await self.sincronizar_comandos_guild(guild)
 
     async def on_guild_join(self, guild: discord.Guild):
-        try:
-            self.tree.copy_global_to(guild=guild)
-            await self.tree.sync(guild=guild)
-            print(f"Comandos sincronizados al entrar a: {guild.name} ({guild.id})")
-        except Exception as e:
-            print(f"Error sincronizando al entrar a {guild.id}: {e}")
+        await self.sincronizar_comandos_guild(guild)
 
     async def on_message(self, message: discord.Message):
         if message.author.bot or not message.guild:
@@ -226,8 +217,9 @@ class TraductorBot(discord.Client):
 
 
 def registrar_comandos(client: TraductorBot) -> None:
-    if client.tree.get_command("ping") is not None:
+    if client._comandos_registrados:
         return
+    client._comandos_registrados = True
 
     opciones_idiomas = [
         app_commands.Choice(name=nombre, value=codigo)
@@ -283,7 +275,7 @@ def registrar_comandos(client: TraductorBot) -> None:
 
         await interaction.response.send_message("\n".join(lineas), ephemeral=True)
 
-    # 4. /excluir-canal (soporta 1 o varios canales/categorías)
+    # 4. /excluir-canal
     @client.tree.command(
         name="excluir-canal",
         description="Excluye o reincorpora uno o varios canales/categorías (ej: #general #general-english).",
@@ -424,13 +416,20 @@ def registrar_comandos(client: TraductorBot) -> None:
                     read_message_history=True,
                 )
 
-            categoria = discord.utils.get(guild.categories, name=nombre_cat)
-            if categoria is None:
-                categoria = await guild.create_category(
-                    name=nombre_cat, overwrites=overwrites_cat
+            try:
+                categoria = discord.utils.get(guild.categories, name=nombre_cat)
+                if categoria is None:
+                    categoria = await guild.create_category(
+                        name=nombre_cat, overwrites=overwrites_cat
+                    )
+                else:
+                    await categoria.edit(overwrites=overwrites_cat)
+            except discord.Forbidden:
+                await interaction.followup.send(
+                    f"Sin permisos (50013) para crear/editar la categoría **{nombre_cat}**.",
+                    ephemeral=True,
                 )
-            else:
-                await categoria.edit(overwrites=overwrites_cat)
+                return
 
             for canal in list(guild.text_channels):
                 if len(guild.channels) >= 495:
@@ -465,12 +464,20 @@ def registrar_comandos(client: TraductorBot) -> None:
                     await traducir_texto(canal.topic, lang_code) if canal.topic else None
                 )
 
-                nuevo_canal = await guild.create_text_channel(
-                    name=nombre_final,
-                    category=categoria,
-                    topic=tema_trad[:1024] if tema_trad else None,
-                    overwrites=overwrites_cat,
-                )
+                try:
+                    nuevo_canal = await guild.create_text_channel(
+                        name=nombre_final,
+                        category=categoria,
+                        topic=tema_trad[:1024] if tema_trad else None,
+                        overwrites=overwrites_cat,
+                    )
+                except discord.Forbidden:
+                    await interaction.followup.send(
+                        f"Sin permisos (50013) para crear el canal **{nombre_final}**.",
+                        ephemeral=True,
+                    )
+                    return
+
                 cfg["espejos"][origen_id][lang_code] = nuevo_canal.id
                 if nuevo_canal.id not in cfg["espejos_ids"]:
                     cfg["espejos_ids"].append(nuevo_canal.id)
@@ -546,13 +553,24 @@ def registrar_comandos(client: TraductorBot) -> None:
     async def on_app_command_error(
         interaction: discord.Interaction, error: app_commands.AppCommandError
     ):
-        msg = f"Error ejecutando el comando: `{error}`"
+        original = getattr(error, "original", error)
         if isinstance(error, app_commands.MissingPermissions):
             msg = "No tienes permisos suficientes para usar este comando."
-        if interaction.response.is_done():
-            await interaction.followup.send(msg, ephemeral=True)
+        elif isinstance(original, discord.Forbidden):
+            msg = (
+                "Discord devolvió **403 Missing Permissions**. "
+                "Asigna **Administrar canales** al rol del bot y súbelo en la jerarquía."
+            )
         else:
-            await interaction.response.send_message(msg, ephemeral=True)
+            msg = f"Error ejecutando el comando: `{error}`"
+
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(msg, ephemeral=True)
+            else:
+                await interaction.response.send_message(msg, ephemeral=True)
+        except discord.HTTPException as exc:
+            print(f"Error enviando respuesta de error: {exc}")
 
 
 # ==========================================
