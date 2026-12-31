@@ -1,13 +1,12 @@
 import asyncio
 import os
-import traceback
 import random
 import re
 import aiohttp
+from aiohttp import web
 
 import discord
 from discord import app_commands
-from aiohttp import web
 
 class Bot(discord.Client):
     def __init__(self, con_intents: bool = True):
@@ -124,3 +123,18 @@ async def porn_roblox_command(interaction: discord.Interaction):
 
 async def main():
     token = os.environ.get("DISCORD_TOKEN", "").strip()
+    if not token:
+        raise ValueError("Falta la variable de entorno DISCORD_TOKEN")
+
+    bot = Bot(con_intents=True)
+    
+    # Iniciar servidor web en segundo plano
+    runner = await iniciar_web()
+
+    try:
+        await bot.start(token)
+    finally:
+        await runner.cleanup()
+
+if __name__ == "__main__":
+    asyncio.run(main())
