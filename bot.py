@@ -26,6 +26,8 @@ IDIOMAS_DISPONIBLES: Dict[str, Tuple[str, str]] = {
     "ru": ("Ruso (Русский)", "🇷🇺"),
 }
 
+CODIGOS_IDIOMA = tuple(IDIOMAS_DISPONIBLES.keys())
+
 COLOR_PRIMARIO = 0x5865F2
 COLOR_EXITO = 0x23A55A
 COLOR_AVISO = 0xF0B232
@@ -325,6 +327,7 @@ def registrar_comandos(client: TraductorBot) -> None:
             name="🪞 Espejos y Traducción",
             value=(
                 "`/duplicar-canales` — Crea espejos (categoría auto o separadas por coma), permisos cruzados y copia historial.\n"
+                "`/eliminar-duplicados` — Borra todos los espejos y limpia el registro.\n"
                 "`/idioma` — Traduce nombres y temas de canales no excluidos.\n"
                 "`/ping` — Estado y latencia del bot."
             ),
@@ -749,7 +752,100 @@ def registrar_comandos(client: TraductorBot) -> None:
         )
         await interaction.followup.send(embed=embed, ephemeral=True)
 
-    # 8. /idioma
+    # 8. /eliminar-duplicados
+    @client.tree.command(
+        name="eliminar-duplicados",
+        description="Elimina todos los canales espejo duplicados y limpia su registro.",
+    )
+    @app_commands.describe(
+        restaurar_origen="Quita el bloqueo view_channel de los roles de idioma en canales originales",
+        incluir_huerfanos="Borra también canales con sufijo de idioma (-en, -pt, etc.) aunque no estén en JSON",
+    )
+    @app_commands.checks.has_permissions(manage_channels=True)
+    async def eliminar_duplicados(
+        interaction: discord.Interaction,
+        restaurar_origen: bool = True,
+        incluir_huerfanos: bool = True,
+    ):
+        await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild
+        if not guild:
+            return
+
+        cfg = obtener_guild_cfg(guild.id)
+        ids_espejos_json = set(cfg.get("espejos_ids", []))
+        for mapa in cfg.get("espejos", {}).values():
+            for cid in mapa.values():
+                if isinstance(cid, int):
+                    ids_espejos_json.add(cid)
+
+        eliminados = 0
+        fallos = 0
+        ids_borrados = set()
+
+        for canal in list(guild.text_channels):
+            es_registrado = canal.id in ids_espejos_json
+            es_huerfano = incluir_huerfanos and any(
+                canal.name.endswith(f"-{code}") for code in CODIGOS_IDIOMA
+            )
+            if not (es_registrado or es_huerfano):
+                continue
+
+            try:
+                await canal.delete(reason="Limpieza de canales espejo duplicados")
+                eliminados += 1
+                ids_borrados.add(canal.id)
+                await asyncio.sleep(0.6)
+            except discord.Forbidden:
+                fallos += 1
+            except Exception as e:
+                print(f"[Error borrando espejo {canal.id}]: {e}")
+                fallos += 1
+
+        restaurados = 0
+        if restaurar_origen:
+            roles_por_id = {r.id: r for r in guild.roles}
+            for origen_id in cfg.get("espejos", {}).keys():
+                canal_orig = (
+                    guild.get_channel(int(origen_id))
+                    if origen_id.isdigit()
+                    else None
+                )
+                if not isinstance(canal_orig, discord.TextChannel):
+                    continue
+                for role_ids in cfg.get("roles_idioma", {}).values():
+                    for rid in role_ids:
+                        rol = roles_por_id.get(rid)
+                        if not rol:
+                            continue
+                        try:
+                            await canal_orig.set_permissions(rol, view_channel=None)
+                            restaurados += 1
+                        except discord.Forbidden:
+                            pass
+
+        cfg["espejos"] = {}
+        cfg["espejos_ids"] = []
+        for cid in list(cfg.get("mensajes_traducidos", {}).keys()):
+            if cid.isdigit() and int(cid) in ids_borrados:
+                cfg["mensajes_traducidos"].pop(cid, None)
+        actualizar_guild_cfg(guild.id, cfg)
+
+        embed = crear_embed(
+            "🧹 Duplicados eliminados",
+            f"**Canales borrados:** `{eliminados}`"
+            + (f" | **Sin permiso:** `{fallos}`" if fallos else "")
+            + (
+                f"\n**Permisos restaurados en origen:** `{restaurados}`"
+                if restaurar_origen
+                else ""
+            ),
+            COLOR_EXITO if fallos == 0 else COLOR_AVISO,
+            guild,
+        )
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+    # 9. /idioma
     @client.tree.command(
         name="idioma",
         description="Traduce nombres y temas de canales no excluidos a un idioma.",
