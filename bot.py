@@ -41,7 +41,7 @@ def crear_embed(
     emb = discord.Embed(title=titulo, description=descripcion, color=color)
     if guild and guild.icon:
         emb.set_thumbnail(url=guild.icon.url)
-    emb.set_footer(text="Traductor Mirror • Render Ready")
+    emb.set_footer(text="Traductor Mirror • Webhooks + Render")
     return emb
 
 
@@ -72,6 +72,7 @@ def obtener_guild_cfg(guild_id: int) -> dict:
             "excluidos": [],
             "espejos": {},
             "espejos_ids": [],
+            "mensajes_traducidos": {},
         }
         guardar_config(data)
     else:
@@ -79,6 +80,7 @@ def obtener_guild_cfg(guild_id: int) -> dict:
         data[gid].setdefault("excluidos", [])
         data[gid].setdefault("espejos", {})
         data[gid].setdefault("espejos_ids", [])
+        data[gid].setdefault("mensajes_traducidos", {})
     return data[gid]
 
 
@@ -89,20 +91,65 @@ def actualizar_guild_cfg(guild_id: int, guild_cfg: dict) -> None:
 
 
 # ==========================================
-# UTILIDADES DE TRADUCCIÓN Y CANALES
+# UTILIDADES DE TRADUCCIÓN, WEBHOOKS Y CANALES
 # ==========================================
-def traducir_texto_sync(texto: str, destino: str) -> str:
+def traducir_texto_sync(texto: str, destino: str) -> Optional[str]:
     if not texto or not texto.strip():
-        return texto
+        return None
     try:
-        return GoogleTranslator(source="auto", target=destino).translate(texto)
+        traducido = GoogleTranslator(source="auto", target=destino).translate(texto)
+        return traducido if traducido else None
     except Exception as e:
         print(f"[Traducción error -> {destino}]: {e}")
-        return texto
+        return None
 
 
-async def traducir_texto(texto: str, destino: str) -> str:
+async def traducir_texto(texto: str, destino: str) -> Optional[str]:
     return await asyncio.to_thread(traducir_texto_sync, texto, destino)
+
+
+async def obtener_o_crear_webhook(canal: discord.TextChannel) -> Optional[discord.Webhook]:
+    try:
+        webhooks = await canal.webhooks()
+        propio = discord.utils.get(webhooks, name="MirrorTraductor")
+        if propio:
+            return propio
+        return await canal.create_webhook(name="MirrorTraductor")
+    except discord.Forbidden:
+        return None
+    except Exception as e:
+        print(f"[Webhook error en {canal.id}]: {e}")
+        return None
+
+
+async def enviar_traduccion_webhook(
+    destino_ch: discord.TextChannel,
+    autor_nombre: str,
+    avatar_url: str,
+    texto: str,
+    lang_code: str,
+    *,
+    permitir_fallback_sin_traducir: bool = False,
+) -> bool:
+    texto_traducido = await traducir_texto(texto, lang_code)
+    if not texto_traducido:
+        if not permitir_fallback_sin_traducir:
+            return False
+        texto_traducido = texto
+
+    contenido = texto_traducido[:2000]
+    webhook = await obtener_o_crear_webhook(destino_ch)
+
+    if webhook:
+        await webhook.send(
+            content=contenido,
+            username=autor_nombre[:80],
+            avatar_url=avatar_url,
+            wait=False,
+        )
+    else:
+        await destino_ch.send(f"**{autor_nombre}:** {contenido}")
+    return True
 
 
 def limpiar_nombre_canal(nombre: str) -> str:
@@ -198,7 +245,7 @@ class TraductorBot(discord.Client):
         await self.sincronizar_comandos_guild(guild)
 
     async def on_message(self, message: discord.Message):
-        if message.author.bot or not message.guild:
+        if message.author.bot or message.webhook_id is not None or not message.guild:
             return
         if not message.content or not message.content.strip():
             return
@@ -217,30 +264,27 @@ class TraductorBot(discord.Client):
         if not espejos_canal:
             return
 
+        avatar_url = message.author.display_avatar.url
+        autor_nombre = message.author.display_name
+
         for lang_code, espejo_channel_id in espejos_canal.items():
             destino_ch = message.guild.get_channel(espejo_channel_id)
             if not isinstance(destino_ch, discord.TextChannel):
                 continue
 
-            texto_traducido = await traducir_texto(message.content, lang_code)
-            if not texto_traducido:
-                continue
-
-            _, bandera = IDIOMAS_DISPONIBLES.get(lang_code, ("", "🌐"))
-            embed = discord.Embed(
-                description=texto_traducido[:4000],
-                color=COLOR_PRIMARIO,
-            )
-            embed.set_author(
-                name=f"{message.author.display_name} • {bandera} {lang_code.upper()}",
-                icon_url=message.author.display_avatar.url,
-            )
-            embed.set_footer(text=f"Desde #{message.channel.name}")
-
             try:
-                await destino_ch.send(embed=embed)
+                enviado = await enviar_traduccion_webhook(
+                    destino_ch=destino_ch,
+                    autor_nombre=autor_nombre,
+                    avatar_url=avatar_url,
+                    texto=message.content,
+                    lang_code=lang_code,
+                    permitir_fallback_sin_traducir=False,
+                )
+                if not enviado:
+                    print(f"[Aviso] No se tradujo mensaje a '{lang_code}' en {destino_ch.id}")
             except discord.Forbidden:
-                print(f"Sin permiso para escribir en canal espejo {destino_ch.id}")
+                print(f"Sin permiso para escribir/webhook en canal espejo {destino_ch.id}")
             except Exception as e:
                 print(f"Error enviando traducción a {destino_ch.id}: {e}")
 
@@ -263,7 +307,7 @@ def registrar_comandos(client: TraductorBot) -> None:
     async def ayuda(interaction: discord.Interaction):
         embed = crear_embed(
             "🌐 Panel de Comandos — Traductor Mirror",
-            "Espejos automáticos con traducción en tiempo real y control de permisos por rol.",
+            "Espejos con Webhooks (mismo nombre y avatar en el idioma destino), historial previo y control de permisos.",
             COLOR_PRIMARIO,
             interaction.guild,
         )
@@ -280,7 +324,7 @@ def registrar_comandos(client: TraductorBot) -> None:
         embed.add_field(
             name="🪞 Espejos y Traducción",
             value=(
-                "`/duplicar-canales` — Crea espejos en categorías indicadas (coma) o detecta la categoría del canal.\n"
+                "`/duplicar-canales` — Crea espejos (categoría auto o separadas por coma), permisos cruzados y copia historial.\n"
                 "`/idioma` — Traduce nombres y temas de canales no excluidos.\n"
                 "`/ping` — Estado y latencia del bot."
             ),
@@ -438,12 +482,13 @@ def registrar_comandos(client: TraductorBot) -> None:
     # 7. /duplicar-canales
     @client.tree.command(
         name="duplicar-canales",
-        description="Crea espejos en categorías indicadas (coma) o detecta la categoría del canal.",
+        description="Crea espejos con permisos cruzados, categoría auto/coma y copia historial traducido.",
     )
     @app_commands.describe(
         idioma_base="Idioma principal del servidor (no se duplicará ese idioma)",
         ocultar_origen="Oculta el canal original a los roles de idioma vinculados",
         categorias="Opcional: nombres separados por coma (ej: Información, Comunidad)",
+        historial_limite="Cantidad de mensajes previos a traducir por espejo (0 para omitir, máx 100)",
     )
     @app_commands.choices(idioma_base=opciones_idiomas)
     @app_commands.checks.has_permissions(manage_channels=True)
@@ -452,11 +497,13 @@ def registrar_comandos(client: TraductorBot) -> None:
         idioma_base: Optional[app_commands.Choice[str]] = None,
         ocultar_origen: bool = True,
         categorias: Optional[str] = None,
+        historial_limite: int = 25,
     ):
         await interaction.response.defer(ephemeral=True)
         guild = interaction.guild
         cfg = obtener_guild_cfg(guild.id)
         base_code = idioma_base.value if idioma_base else "es"
+        limite_hist = max(0, min(historial_limite, 100))
 
         idiomas_objetivo: Dict[str, List[discord.Role]] = {}
         for lang_code, role_ids in cfg["roles_idioma"].items():
@@ -523,6 +570,7 @@ def registrar_comandos(client: TraductorBot) -> None:
         actualizados = 0
         origenes_ocultos = 0
         fallos_origen = 0
+        mensajes_copiados = 0
 
         for canal in list(guild.text_channels):
             if len(guild.channels) >= 495:
@@ -563,6 +611,7 @@ def registrar_comandos(client: TraductorBot) -> None:
                         send_messages=True,
                         manage_channels=True,
                         manage_permissions=True,
+                        manage_webhooks=True,
                     ),
                 }
 
@@ -597,40 +646,90 @@ def registrar_comandos(client: TraductorBot) -> None:
                         actualizados += 1
                     except discord.Forbidden:
                         pass
-                    continue
-
-                nombre_trad = await traducir_texto(canal.name, lang_code)
-                nombre_final = f"{limpiar_nombre_canal(nombre_trad)}-{lang_code}"[:100]
-                tema_trad = (
-                    await traducir_texto(canal.topic, lang_code) if canal.topic else None
-                )
-
-                try:
-                    nuevo_canal = await guild.create_text_channel(
-                        name=nombre_final,
-                        category=categoria_destino,
-                        topic=tema_trad[:1024] if tema_trad else None,
-                        overwrites=overwrites_espejo,
+                    canal_espejo = espejo_existente
+                else:
+                    nombre_trad = await traducir_texto(canal.name, lang_code)
+                    nombre_base = limpiar_nombre_canal(nombre_trad or canal.name)
+                    nombre_final = f"{nombre_base}-{lang_code}"[:100]
+                    tema_trad = (
+                        await traducir_texto(canal.topic, lang_code)
+                        if canal.topic
+                        else None
                     )
-                except discord.Forbidden:
-                    nombre_cat_err = (
-                        categoria_destino.name if categoria_destino else "sin categoría"
-                    )
-                    embed = crear_embed(
-                        "❌ Sin permisos (50013)",
-                        f"No pude crear **{nombre_final}** en **{nombre_cat_err}**. "
-                        "Sube el rol del bot y activa **Administrar canales**.",
-                        COLOR_ERROR,
-                        guild,
-                    )
-                    await interaction.followup.send(embed=embed, ephemeral=True)
-                    return
 
-                cfg["espejos"][origen_id][lang_code] = nuevo_canal.id
-                if nuevo_canal.id not in cfg["espejos_ids"]:
-                    cfg["espejos_ids"].append(nuevo_canal.id)
-                creados += 1
-                await asyncio.sleep(0.6)
+                    try:
+                        canal_espejo = await guild.create_text_channel(
+                            name=nombre_final,
+                            category=categoria_destino,
+                            topic=(tema_trad or canal.topic)[:1024]
+                            if (tema_trad or canal.topic)
+                            else None,
+                            overwrites=overwrites_espejo,
+                        )
+                    except discord.Forbidden:
+                        nombre_cat_err = (
+                            categoria_destino.name
+                            if categoria_destino
+                            else "sin categoría"
+                        )
+                        embed = crear_embed(
+                            "❌ Sin permisos (50013)",
+                            f"No pude crear **{nombre_final}** en **{nombre_cat_err}**. "
+                            "Sube el rol del bot y activa **Administrar canales**.",
+                            COLOR_ERROR,
+                            guild,
+                        )
+                        await interaction.followup.send(embed=embed, ephemeral=True)
+                        return
+
+                    cfg["espejos"][origen_id][lang_code] = canal_espejo.id
+                    if canal_espejo.id not in cfg["espejos_ids"]:
+                        cfg["espejos_ids"].append(canal_espejo.id)
+                    creados += 1
+                    await asyncio.sleep(0.6)
+
+                # Copiar historial previo traducido vía Webhook
+                if limite_hist > 0:
+                    clave_hist = str(canal_espejo.id)
+                    cfg["mensajes_traducidos"].setdefault(clave_hist, [])
+                    ya_enviados = set(cfg["mensajes_traducidos"][clave_hist])
+
+                    try:
+                        mensajes_previos = [
+                            m
+                            async for m in canal.history(
+                                limit=limite_hist, oldest_first=True
+                            )
+                            if not m.author.bot
+                            and m.webhook_id is None
+                            and m.content
+                            and m.content.strip()
+                        ]
+                    except discord.Forbidden:
+                        mensajes_previos = []
+
+                    for m in mensajes_previos:
+                        if m.id in ya_enviados:
+                            continue
+                        try:
+                            enviado = await enviar_traduccion_webhook(
+                                destino_ch=canal_espejo,
+                                autor_nombre=m.author.display_name,
+                                avatar_url=m.author.display_avatar.url,
+                                texto=m.content,
+                                lang_code=lang_code,
+                                permitir_fallback_sin_traducir=False,
+                            )
+                            if enviado:
+                                ya_enviados.add(m.id)
+                                mensajes_copiados += 1
+                                await asyncio.sleep(0.8)
+                        except discord.Forbidden:
+                            break
+                        except Exception as e:
+                            print(f"[Historial error {canal.id}->{lang_code}]: {e}")
+
+                    cfg["mensajes_traducidos"][clave_hist] = list(ya_enviados)[-500:]
 
         actualizar_guild_cfg(guild.id, cfg)
         cats_txt = (
@@ -642,6 +741,7 @@ def registrar_comandos(client: TraductorBot) -> None:
             "🪞 Duplicación completada",
             f"**Modo categoría:** {cats_txt}\n"
             f"**Espejos creados:** `{creados}` | **Actualizados:** `{actualizados}`\n"
+            f"**Historial traducido:** `{mensajes_copiados}` mensajes\n"
             f"**Bloqueos en origen:** `{origenes_ocultos}`"
             + (f" | **Sin permiso:** `{fallos_origen}`" if fallos_origen else ""),
             COLOR_EXITO if fallos_origen == 0 else COLOR_AVISO,
@@ -688,9 +788,8 @@ def registrar_comandos(client: TraductorBot) -> None:
             if canal.id in cfg["espejos_ids"] or esta_excluido(canal, cfg["excluidos"]):
                 continue
 
-            nuevo_nombre = limpiar_nombre_canal(
-                await traducir_texto(canal.name, destino)
-            )
+            trad_nombre = await traducir_texto(canal.name, destino)
+            nuevo_nombre = limpiar_nombre_canal(trad_nombre or canal.name)
             nuevo_tema = (
                 await traducir_texto(canal.topic, destino) if canal.topic else None
             )
@@ -698,7 +797,9 @@ def registrar_comandos(client: TraductorBot) -> None:
             try:
                 await canal.edit(
                     name=nuevo_nombre[:100],
-                    topic=nuevo_tema[:1024] if nuevo_tema else None,
+                    topic=(nuevo_tema or canal.topic)[:1024]
+                    if (nuevo_tema or canal.topic)
+                    else None,
                 )
                 actualizados += 1
                 await asyncio.sleep(1.2)
@@ -724,7 +825,7 @@ def registrar_comandos(client: TraductorBot) -> None:
         elif isinstance(original, discord.Forbidden):
             msg = (
                 "Discord devolvió **403 Missing Permissions**. "
-                "Asigna **Administrar canales** al rol del bot y súbelo por encima de los roles de idioma."
+                "Asigna **Administrar canales** y **Administrar webhooks** al rol del bot y súbelo por encima de los roles de idioma."
             )
         else:
             msg = f"Error ejecutando el comando: `{error}`"
